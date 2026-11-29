@@ -208,6 +208,11 @@ mod tests {
         assert!(fields.contains(&("published-on".into(), Value::Date("2023-02-28".into()))));
         assert_eq!(state.search("unusual", 20)[0].1.id, note);
         assert_eq!(state.search("Test Author", 20)[0].1.id, note);
+        let title_matches = state.search("Moss", 20);
+        assert_eq!(title_matches.len(), 1);
+        assert_eq!(title_matches[0].1.id, note);
+        let (image, _) = state.note_with_fields(space, picture).await.unwrap();
+        assert_eq!(body::title(&image.body, &mut |_| None).plain, "Image 1");
         let (hash, media) = state.note_file(space, picture, "image").await.unwrap().unwrap();
         assert_eq!(media, "image/png");
         assert_eq!(state.blobs(space).read(hash).unwrap(), images[0].bytes);

@@ -197,7 +197,7 @@ impl Clip {
         let fields =
             source_fields(self.captured_at, &self.url, &self.authors, self.published_on.as_deref());
         for (index, (note, hash, size, media_type)) in images.iter().enumerate() {
-            let image_title = format!("Image {} from {title}\n", index + 1);
+            let image_title = format!("Image {}\n", index + 1);
             staged.add_file(*hash, *size, media_type)?;
             staged.insert_note(
                 *note,

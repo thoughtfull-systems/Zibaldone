@@ -36,6 +36,9 @@ an image identifier already in use for a new import returns an error.
 
 The extension escapes literal dollar signs in article text so they don't start or end math spans.
 
+For each new capture, the importer writes `Image 1`, `Image 2`, and so on as the image note titles,
+in the order of the `images` list.
+
 ### Import request for videos
 
 The importer also accepts YouTube video pages in the same request. It creates a `video` note for
