@@ -211,6 +211,14 @@ owner shows the notes beside a PDF and `false` when they hide them. On opening t
 shows the notes pane if the setting is `true`. Writing the setting doesn't change the note's body or
 metadata.
 
+## Visibility of the image notes pane
+
+The note setting `linux.image-notes-visible` holds a boolean. The Linux app writes `true` when the
+owner shows the notes beside an image and `false` when they hide them. When the image note opens,
+the pane shows if the setting holds `true`. An absent or non-boolean value hides the pane. The
+setting syncs and moves with the note. Writing it leaves the note's body, fields, and metadata
+intact.
+
 ## Reading position in a PDF
 
 The note setting `linux.pdf-reading-position` holds a list of three values in order. The first is

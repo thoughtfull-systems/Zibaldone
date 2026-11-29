@@ -135,6 +135,7 @@ fn request_quit(app: adw::Application, window: Option<Window>) {
             window.finish_search_pane().await;
             window.finish_project_pane().await;
             window.finish_pdf_reading_position().await;
+            window.finish_media_notes().await;
         }
         app.quit();
     });

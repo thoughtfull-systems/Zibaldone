@@ -41,6 +41,14 @@ directly, with no other note between.
 
 An `image` note's body can describe the picture, which search indexes like any body.
 
+### Opening images on Linux
+
+When an image note opens, the Linux app displays the picture from its `image` field in the note
+area. It fits the picture to the available space and preserves its proportions. **Show notes** opens
+the editable note body and its backlinks to the right of the picture. The owner can drag the divider
+to resize the panes. **Hide notes** gives the space back to the image. The app restores each note's
+last choice using the [image notes pane setting][image-notes-pane].
+
 ## Adding files
 
 When the owner adds a file to a space, by dropping, pasting, sharing, or picking it, the app creates
@@ -166,3 +174,5 @@ An embed of a `pdf` note shows the first page using `thumbnail`. Activating the 
 reader. If the preview is unavailable, the embed shows the note's title or its explicit label as a
 link. The same preview works for an earlier `file` note whose attachment has media type
 `application/pdf`.
+
+[image-notes-pane]: space-document.md#visibility-of-the-image-notes-pane

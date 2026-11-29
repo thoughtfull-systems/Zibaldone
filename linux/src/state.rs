@@ -37,8 +37,6 @@ pub const POLICY: Policy = Policy::All;
 const BACKLINKS_HEIGHT: &str = "linux.backlinks-height";
 /// The pet name of the space that a new machine starts with.
 const DEFAULT_SPACE: &str = "Default";
-/// The note setting that keeps a PDF's notes pane open.
-const PDF_NOTES_VISIBLE: &str = "linux.pdf-notes-visible";
 /// How many times a machine tries to receive a space that another shared with it while pairing.
 const RECEIVE_TRIES: u32 = 6;
 /// How long the instance gathers changes made on the machine before it syncs them.
@@ -650,22 +648,28 @@ impl State {
         Ok(())
     }
 
-    pub(crate) async fn pdf_notes_visible(&self, space: Id, note: Id) -> Result<bool> {
+    pub(crate) async fn media_notes_visible(
+        &self,
+        space: Id,
+        note: Id,
+        setting: &str,
+    ) -> Result<bool> {
         let space = self.space(space).await?;
         let space = space.lock().await;
-        Ok(space.setting(Some(note), PDF_NOTES_VISIBLE)? == Some(true.into()))
+        Ok(space.setting(Some(note), setting)? == Some(true.into()))
     }
 
-    pub(crate) async fn set_pdf_notes_visible(
+    pub(crate) async fn set_media_notes_visible(
         &self,
         space_id: Id,
         note: Id,
+        setting: &str,
         visible: bool,
     ) -> Result<()> {
         let store = self.store.lock().await;
         let space = self.space(space_id).await?;
         let mut space = space.lock().await;
-        space.set_setting(Some(note), PDF_NOTES_VISIBLE, visible)?;
+        space.set_setting(Some(note), setting, visible)?;
         let saved = store.save_space(&space);
         self.changed_here(space_id);
         saved

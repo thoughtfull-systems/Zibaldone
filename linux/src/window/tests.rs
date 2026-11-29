@@ -104,6 +104,73 @@ fn reveal_work_addition(window: &Window, button: &str, placeholder: &str) -> gtk
 }
 
 #[test]
+fn image_notes_show_the_original_and_restore_their_own_sidebar() {
+    init_gtk();
+    let runtime = crate::app::test_runtime();
+    let root = tempfile::tempdir().unwrap();
+    let dirs = Dirs::under(root.path());
+    let state = runtime.block_on(State::for_test(dirs.clone())).unwrap();
+    let png = |width| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(width, 16)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let (space, first, second) = runtime.block_on(async {
+        let space = state.spaces().await[0].0;
+        let first =
+            state.add_bytes(space, png(24), "First.png".into(), "image/png".into()).await.unwrap();
+        let second =
+            state.add_bytes(space, png(32), "Second.png".into(), "image/png".into()).await.unwrap();
+        (space, first, second)
+    });
+    let app = adw::Application::builder()
+        .application_id("systems.thoughtfull.Zibaldone.ImageNotesPaneTest")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let open = |window: &Window, note, width| {
+        window.open_note(space, note);
+        let picture = &window.inner().media_image;
+        until(|| {
+            picture.is_mapped()
+                && picture.paintable().is_some_and(|image| image.intrinsic_width() == width)
+        });
+    };
+    let window = Window::new(&app, state.clone());
+    present(&window.gtk_window());
+    open(&window, first, 24);
+    let inner = window.inner();
+    assert!(!inner.widget.is_mapped());
+    assert_eq!(inner.media_toggle.label().as_deref(), Some("Show notes"));
+    inner.media_toggle.emit_clicked();
+    until(|| inner.widget.is_mapped());
+    assert!(inner.media_image.is_mapped());
+    assert_eq!(inner.media_toggle.label().as_deref(), Some("Hide notes"));
+    open(&window, second, 32);
+    assert!(!inner.widget.is_mapped());
+    open(&window, first, 24);
+    assert!(inner.widget.is_mapped());
+    window.gtk_window().close();
+    runtime.block_on(state.finish());
+    window.gtk_window().destroy();
+
+    let state = runtime.block_on(State::for_test(dirs)).unwrap();
+    let window = Window::new(&app, state);
+    present(&window.gtk_window());
+    open(&window, first, 24);
+    let inner = window.inner();
+    assert!(inner.widget.is_mapped());
+    inner.media_toggle.emit_clicked();
+    open(&window, second, 32);
+    open(&window, first, 24);
+    assert!(!inner.widget.is_mapped());
+    assert_eq!(inner.media_toggle.label().as_deref(), Some("Show notes"));
+    window.gtk_window().close();
+}
+
+#[test]
 fn project_sidebar_splits_notes_and_restores_a_bounded_machine_width() {
     init_gtk();
     let runtime = crate::app::test_runtime();

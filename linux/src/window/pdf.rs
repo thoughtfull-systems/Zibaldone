@@ -11,14 +11,13 @@ use adw::prelude::*;
 use gtk::{cairo, gdk, glib};
 use poppler::{Document, Page, SelectionStyle};
 use zib_core::Id;
-use zib_core::pdf::{Highlight, MEDIA_TYPE, ReadingPosition, Rect, Selection};
-use zib_core::schema;
+use zib_core::pdf::{Highlight, ReadingPosition, Rect, Selection};
 use zib_core::space::FileHash;
 
 use crate::app::core;
 use crate::state::State;
 
-use super::Window;
+use super::{Window, media};
 
 mod rendering;
 mod selection;
@@ -33,24 +32,6 @@ pub(super) struct Source {
     pub hash: FileHash,
 }
 
-impl Source {
-    pub async fn for_note(
-        state: &State,
-        space: Id,
-        note: &zib_core::space::Note,
-    ) -> Option<(Self, bool)> {
-        if !matches!(note.type_name.as_str(), schema::FILE | schema::PDF) {
-            return None;
-        }
-        let (hash, media) = state.note_file(space, note.id, "file").await.ok()??;
-        if media != MEDIA_TYPE {
-            return None;
-        }
-        let notes_visible = state.pdf_notes_visible(space, note.id).await.unwrap_or_default();
-        Some((Self { space, note: note.id, hash }, notes_visible))
-    }
-}
-
 impl Window {
     pub(crate) fn finish_pdf_rendering() {
         rendering::finish();
@@ -58,7 +39,7 @@ impl Window {
 
     pub(super) fn jump_to_pdf_highlight(&self, highlight: Id) {
         let inner = self.inner();
-        if inner.pdf_source.get().is_none() {
+        if !matches!(inner.media_source.get(), Some(media::Source::Pdf(_))) {
             return;
         }
         if let Some(reader) = inner.pdf.borrow().as_ref() {
@@ -69,95 +50,11 @@ impl Window {
         }
     }
 
-    pub(super) fn toggle_pdf_notes(&self) {
+    pub(super) fn close_pdf(&self) {
         let inner = self.inner();
-        let Some(Source { space, note, .. }) = inner.pdf_source.get() else { return };
-        let Ok(writing) = inner.pdf_notes_write.clone().try_lock_owned() else { return };
-        let visible = !inner.project_pane.widget.is_visible();
-        if visible {
-            self.show_pdf_notes(true);
-            inner.widget.grab_focus();
-        } else {
-            self.remember_pdf_notes_width();
-            self.show_pdf_notes(false);
-            if let Some(reader) = inner.pdf.borrow().as_ref() {
-                reader.focus();
-            }
-        }
-        inner.pdf_toggle.set_sensitive(false);
-        let state = inner.state.clone();
-        let saved = core(async move { state.set_pdf_notes_visible(space, note, visible).await });
-        let window = self.clone();
-        glib::spawn_future_local(async move {
-            let result = saved.await;
-            drop(writing);
-            window.inner().pdf_toggle.set_sensitive(true);
-            if let Err(error) = result {
-                window.toast(&format!("Couldn't remember whether to show PDF notes: {error}"));
-            }
-        });
-    }
-
-    fn remember_pdf_notes_width(&self) {
-        let inner = self.inner();
-        let width = inner.pdf_split.width();
-        if inner.project_pane.widget.is_visible() && width > inner.pdf_split.position() {
-            inner.pdf_notes_width.set(Some(width - inner.pdf_split.position()));
-        }
-    }
-
-    fn show_pdf_notes(&self, visible: bool) {
-        let inner = self.inner();
-        inner.project_pane.widget.set_visible(visible);
-        inner.pdf_toggle.set_label(if visible { "Hide notes" } else { "Show notes" });
-        if !visible {
-            return;
-        }
-        let window = Rc::downgrade(&self.0);
-        inner.pdf_split.add_tick_callback(move |pane, _| {
-            let Some(inner) = window.upgrade() else { return glib::ControlFlow::Break };
-            if inner.pdf_source.get().is_none() || !inner.project_pane.widget.is_visible() {
-                return glib::ControlFlow::Break;
-            }
-            let width = pane.width();
-            if width == 0 {
-                return glib::ControlFlow::Continue;
-            }
-            let preferred = inner.pdf_notes_width.get().unwrap_or((width / 3).clamp(280, 440));
-            pane.set_position(width - preferred.max(200).min(width / 2));
-            glib::ControlFlow::Break
-        });
-    }
-
-    pub(super) fn set_pdf_source(&self, view: Option<(Source, bool)>) {
-        let inner = self.inner();
-        let source = view.map(|(source, _)| source);
-        let previous = inner.pdf_source.replace(source);
-        if previous == source {
-            return;
-        }
-        if previous.is_some() && source.is_none() {
-            self.remember_pdf_notes_width();
-        }
         if let Some(reader) = inner.pdf.take() {
             self.save_pdf_reading_position(&reader);
-            inner.pdf_pane.remove(&reader.widget);
-        }
-        inner.pdf_toggle.set_visible(source.is_some());
-        inner.pdf_pane.set_visible(source.is_some());
-        inner.open_file.set_tooltip_text(Some(if source.is_some() {
-            "Open externally"
-        } else {
-            "Open the file"
-        }));
-        if let Some((source, notes_visible)) = view {
-            if previous.is_none() {
-                self.show_pdf_notes(notes_visible);
-            }
-            self.load_pdf(source);
-        } else {
-            inner.project_pane.widget.set_visible(true);
-            self.show_mode();
+            inner.media_pane.remove(&reader.widget);
         }
     }
 
@@ -194,12 +91,9 @@ impl Window {
         }
     }
 
-    fn load_pdf(&self, source: Source) {
+    pub(super) fn load_pdf(&self, source: Source) {
+        self.show_media_status("Opening PDF");
         let inner = self.inner();
-        inner.pdf_status.set_title("Opening PDF");
-        inner.pdf_status.set_description(None);
-        inner.pdf_status.set_child(None::<&gtk::Widget>);
-        inner.pdf_pane.set_visible_child_name("status");
         let state = inner.state.clone();
         let saved = inner.pdf_position_saved.borrow().clone();
         let session = inner.widget.session();
@@ -229,7 +123,7 @@ impl Window {
                 Err(error) => Err(error.to_string()),
             };
             let Some(inner) = window.upgrade().filter(|inner| {
-                inner.pdf_source.get() == Some(source)
+                inner.media_source.get() == Some(media::Source::Pdf(source))
                     && inner.widget.session() == session
                     && inner.pdf.borrow().is_none()
             }) else {
@@ -248,25 +142,17 @@ impl Window {
                         position,
                         inner.toasts.clone(),
                     );
-                    inner.pdf_pane.add_named(&reader.widget, Some("reader"));
-                    inner.pdf_pane.set_visible_child_name("reader");
+                    inner.media_pane.add_named(&reader.widget, Some("reader"));
+                    inner.media_pane.set_visible_child_name("reader");
                     if highlight.is_some() || !inner.project_pane.widget.is_visible() {
                         reader.focus();
                     }
                     inner.pdf.replace(Some(reader));
                 }
                 Err(error) => {
-                    inner.pdf_status.set_title("Couldn't open the PDF");
-                    inner.pdf_status.set_description(Some(&error));
-                    let retry = gtk::Button::with_label("Retry");
-                    retry.set_halign(gtk::Align::Center);
-                    let window = Rc::downgrade(&window.0);
-                    retry.connect_clicked(move |_| {
-                        if let Some(inner) = window.upgrade() {
-                            Window(inner).load_pdf(source);
-                        }
+                    window.show_media_error("Couldn't open the PDF", &error, move |window| {
+                        window.load_pdf(source);
                     });
-                    inner.pdf_status.set_child(Some(&retry));
                 }
             }
         });
@@ -1275,6 +1161,8 @@ fn icon(name: &str, tooltip: &str) -> gtk::Button {
 mod tests {
     use gtk::gio;
     use zib_core::channel::Dirs;
+    use zib_core::pdf::MEDIA_TYPE;
+    use zib_core::schema;
 
     use super::*;
     use crate::test_support::{init_gtk, present, until};
@@ -1568,7 +1456,7 @@ mod tests {
         present(&window.gtk_window());
         open(&window, first);
         assert!(!window.inner().widget.is_mapped());
-        window.inner().pdf_toggle.emit_clicked();
+        window.inner().media_toggle.emit_clicked();
         open(&window, second);
         assert!(!window.inner().widget.is_mapped());
         open(&window, first);
@@ -1582,7 +1470,7 @@ mod tests {
         present(&window.gtk_window());
         open(&window, first);
         assert!(window.inner().widget.is_mapped());
-        window.inner().pdf_toggle.emit_clicked();
+        window.inner().media_toggle.emit_clicked();
         window.gtk_window().close();
         present(&window.gtk_window());
         open(&window, first);
@@ -1754,7 +1642,7 @@ mod tests {
         assert_eq!(state.backlinks(file), vec![(space, saved.note)]);
         assert_eq!(reader.page_number(), 2);
         let reader_width = reader.widget.width();
-        window.inner().pdf_toggle.emit_clicked();
+        window.inner().media_toggle.emit_clicked();
         until(|| {
             window.inner().widget.is_mapped()
                 && reader.widget.width() < reader_width
@@ -1762,15 +1650,15 @@ mod tests {
                 && reader.page_number() == 2
         });
         assert!(Rc::ptr_eq(window.inner().pdf.borrow().as_ref().unwrap(), &reader));
-        until(|| window.inner().pdf_toggle.is_sensitive());
-        window.inner().pdf_toggle.emit_clicked();
+        until(|| window.inner().media_toggle.is_sensitive());
+        window.inner().media_toggle.emit_clicked();
         until(|| {
             !window.inner().widget.is_mapped()
                 && reader.widget.width() == reader_width
                 && reader.page_number() == 2
         });
-        until(|| window.inner().pdf_toggle.is_sensitive());
-        window.inner().pdf_toggle.emit_clicked();
+        until(|| window.inner().media_toggle.is_sensitive());
+        window.inner().media_toggle.emit_clicked();
         window.open_note(space, saved.note);
         until(|| window.inner().widget.text().is_some_and(|text| text.contains("#highlight-")));
         assert!(!reader.widget.is_mapped());

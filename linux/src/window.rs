@@ -23,6 +23,7 @@ use crate::editor_widget::{EditorWidget, PasteTarget, SpellingAction};
 use crate::state::State;
 use crate::tables;
 
+mod media;
 mod pdf;
 mod project_pane;
 mod quick_search;
@@ -104,16 +105,17 @@ pub struct Inner {
     back_button: gtk::Button,
     forward_button: gtk::Button,
     open_file: gtk::Button,
+    media_image: gtk::Picture,
+    media_notes_width: Cell<Option<i32>>,
+    media_notes_write: Arc<tokio::sync::Mutex<()>>,
+    media_pane: gtk::Stack,
+    media_source: Cell<Option<media::Source>>,
+    media_split: gtk::Paned,
+    media_status: adw::StatusPage,
+    media_toggle: gtk::Button,
     pdf: RefCell<Option<Rc<pdf::Reader>>>,
     pdf_highlight: Cell<Option<Id>>,
-    pdf_notes_width: Cell<Option<i32>>,
-    pdf_notes_write: Arc<tokio::sync::Mutex<()>>,
-    pdf_pane: gtk::Stack,
     pdf_position_saved: RefCell<Option<async_channel::Receiver<()>>>,
-    pdf_source: Cell<Option<pdf::Source>>,
-    pdf_split: gtk::Paned,
-    pdf_status: adw::StatusPage,
-    pdf_toggle: gtk::Button,
     status: gtk::MenuButton,
     editor: RefCell<Option<Editor>>,
     /// Whether the note that opens next takes the focus, as a new note does.
@@ -250,8 +252,8 @@ impl Window {
         let open_file = gtk::Button::from_icon_name("document-open-symbolic");
         open_file.set_tooltip_text(Some("Open the file"));
         open_file.set_visible(false);
-        let pdf_toggle = gtk::Button::with_label("Show notes");
-        pdf_toggle.set_visible(false);
+        let media_toggle = gtk::Button::with_label("Show notes");
+        media_toggle.set_visible(false);
         let back_button = gtk::Button::from_icon_name("go-previous-symbolic");
         back_button.set_tooltip_text(Some("Back"));
         let forward_button = gtk::Button::from_icon_name("go-next-symbolic");
@@ -266,7 +268,7 @@ impl Window {
         content_header.pack_start(&back_button);
         content_header.pack_start(&forward_button);
         content_header.pack_start(&open_file);
-        content_header.pack_start(&pdf_toggle);
+        content_header.pack_start(&media_toggle);
         let note_metadata = gtk::MenuButton::builder().label("Note metadata").build();
         note_metadata.set_visible(false);
         content_header.pack_start(&note_metadata);
@@ -330,18 +332,24 @@ impl Window {
             .build();
         let stack = gtk::Stack::new();
         stack.add_named(&empty, Some("empty"));
-        let pdf_status = adw::StatusPage::new();
-        let pdf_pane = gtk::Stack::new();
-        pdf_pane.set_visible(false);
-        pdf_pane.add_named(&pdf_status, Some("status"));
-        let pdf_split = gtk::Paned::builder()
+        let media_image = gtk::Picture::builder()
+            .can_shrink(true)
+            .content_fit(gtk::ContentFit::Contain)
+            .focusable(true)
+            .build();
+        let media_status = adw::StatusPage::new();
+        let media_pane = gtk::Stack::new();
+        media_pane.set_visible(false);
+        media_pane.add_named(&media_image, Some("image"));
+        media_pane.add_named(&media_status, Some("status"));
+        let media_split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .start_child(&pdf_pane)
+            .start_child(&media_pane)
             .end_child(&project_pane.widget)
             .resize_end_child(false)
             .wide_handle(true)
             .build();
-        stack.add_named(&pdf_split, Some("editor"));
+        stack.add_named(&media_split, Some("editor"));
         let content = adw::ToolbarView::new();
         content.add_top_bar(&content_header);
         content.set_content(Some(&stack));
@@ -400,16 +408,17 @@ impl Window {
             back_button,
             forward_button,
             open_file,
+            media_image,
+            media_notes_width: Cell::new(None),
+            media_notes_write: Arc::default(),
+            media_pane,
+            media_source: Cell::new(None),
+            media_split,
+            media_status,
+            media_toggle,
             pdf: RefCell::new(None),
             pdf_highlight: Cell::new(None),
-            pdf_notes_width: Cell::new(None),
-            pdf_notes_write: Arc::default(),
-            pdf_pane,
             pdf_position_saved: RefCell::default(),
-            pdf_source: Cell::new(None),
-            pdf_split,
-            pdf_status,
-            pdf_toggle,
             status,
             editor: RefCell::default(),
             focus_body: Cell::new(false),
@@ -591,7 +600,7 @@ impl Window {
         let w = self.clone();
         self.inner().open_file.connect_clicked(move |_| w.open_file());
         let w = self.clone();
-        self.inner().pdf_toggle.connect_clicked(move |_| w.toggle_pdf_notes());
+        self.inner().media_toggle.connect_clicked(move |_| w.toggle_media_notes());
         let w = self.clone();
         self.inner().back_button.connect_clicked(move |_| w.go(true));
         let w = self.clone();
@@ -952,7 +961,7 @@ impl Window {
         let state = self.inner().state.clone();
         glib::spawn_future_local(async move {
             // An immediate reopen must read the preference after the last toggle saves it.
-            drop(w.inner().pdf_notes_write.lock().await);
+            w.finish_media_notes().await;
             let loaded = core({
                 let state = state.clone();
                 async move {
@@ -960,15 +969,15 @@ impl Window {
                     let body = state.open_body(space, note).await?;
                     let targets: Vec<Id> = body::link_targets(&loaded.body).into_iter().collect();
                     let titles = state.titles(&targets).await;
-                    let pdf = pdf::Source::for_note(&state, space, &loaded).await;
-                    Ok::<_, zib_core::Error>((loaded, body, titles, fields, pdf))
+                    let media = media::Source::for_note(&state, space, &loaded).await;
+                    Ok::<_, zib_core::Error>((loaded, body, titles, fields, media))
                 }
             })
             .await;
             if w.inner().widget.session() != session {
                 return;
             }
-            let (loaded, body, titles, fields, pdf) = match loaded {
+            let (loaded, body, titles, fields, media) = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     w.toast(&format!("Couldn't open the note: {error}"));
@@ -995,13 +1004,13 @@ impl Window {
             ));
             w.update_title();
             w.show_mode();
-            w.set_pdf_source(pdf);
+            w.set_media_source(media);
             if let Some(highlight) = highlight {
                 w.jump_to_pdf_highlight(highlight);
             }
             w.refresh_work();
             w.refresh_backlinks(true);
-            if w.inner().focus_body.take() && pdf.is_none() {
+            if w.inner().focus_body.take() && media.is_none() {
                 widget.grab_focus();
             }
             let session = widget.session();
@@ -1045,16 +1054,16 @@ impl Window {
         let w = self.clone();
         let state = self.inner().state.clone();
         glib::spawn_future_local(async move {
-            if let Ok((fields, pdf)) = core(async move {
+            if let Ok((fields, media)) = core(async move {
                 let (loaded, fields) = state.note_with_fields(space, note).await?;
-                let pdf = pdf::Source::for_note(&state, space, &loaded).await;
-                Ok::<_, zib_core::Error>((fields, pdf))
+                let media = media::Source::for_note(&state, space, &loaded).await;
+                Ok::<_, zib_core::Error>((fields, media))
             })
             .await
                 && w.inner().widget.session() == session
             {
                 w.show_note_metadata(fields);
-                w.set_pdf_source(pdf);
+                w.set_media_source(media);
             }
         });
     }
@@ -1323,7 +1332,7 @@ impl Window {
         }
         self.inner().open_file.set_visible(false);
         self.inner().pdf_highlight.set(None);
-        self.set_pdf_source(None);
+        self.set_media_source(None);
         let inner = self.inner();
         inner.backlinks_generation.set(inner.backlinks_generation.get().wrapping_add(1));
         inner.backlinks_restoring.set(false);
