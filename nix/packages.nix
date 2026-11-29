@@ -11,6 +11,7 @@ let
       # keep-sorted start
       pkgs.gtk4
       pkgs.libadwaita
+      pkgs.poppler
       pkgs.sqlite
       # keep-sorted end
     ];

@@ -37,6 +37,7 @@ Nygard
 Pandoc('s)?
 Pango
 PDFs
+Poppler('s)?
 Qt
 responder('s)?
 Rust

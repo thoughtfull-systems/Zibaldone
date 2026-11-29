@@ -76,6 +76,11 @@ an embedded publication date when it can read those values. PDF creation and mod
 leave `published-on` empty. When the importer writes the URL to the field, the new note's body holds
 only the filename and a blank line. A retry leaves the existing note's body and fields intact.
 
+### Note type for new captures
+
+The instance creates a [`pdf` note](built-in-types.md#pdf) for a new capture. A retry accepts an
+existing `pdf` or `file` note that holds a PDF and returns that note's identifiers.
+
 ## Firefox native messaging
 
 Firefox sends one UTF-8 JavaScript Object Notation (JSON) message per host invocation with the

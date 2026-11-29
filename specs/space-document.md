@@ -204,6 +204,22 @@ absent, or holds anything else, the pane fits its notes, up to a fifth of the ed
 Linux app writes the setting when the owner lets go of the pane's divider, and removes it when they
 unpin the height. Writing or removing it doesn't change the note's body or metadata.
 
+## Visibility of the PDF notes pane
+
+The note setting `linux.pdf-notes-visible` holds a boolean. The Linux app writes `true` when the
+owner shows the notes beside a PDF and `false` when they hide them. On opening the PDF note, the app
+shows the notes pane if the setting is `true`. Writing the setting doesn't change the note's body or
+metadata.
+
+## Reading position in a PDF
+
+The note setting `linux.pdf-reading-position` holds a list of three values in order. The first is
+the canonical file hash as text. The second is the page number as an integer starting at 1. The
+third is a vertical offset from the top of that page, in millionths of its height, as an integer
+from 0 to 1,000,000 inclusive. The Linux app uses the setting only when the hash matches the PDF it
+opens and the page exists in that file. Writing the setting leaves the note's body and metadata
+intact.
+
 ## Saved searches
 
 The optional `saved-searches` root map holds the definitions in the

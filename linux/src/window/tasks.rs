@@ -155,14 +155,18 @@ impl Window {
 
     /// Opens an occurrence or reveals a task in its nearest work context.
     pub fn open_note(&self, space: Id, note: Id) {
-        self.open_work_context(space, note, false);
+        self.open_note_at_highlight(space, note, None);
+    }
+
+    pub(super) fn open_note_at_highlight(&self, space: Id, note: Id, highlight: Option<Id>) {
+        self.open_work_context(space, note, false, highlight);
     }
 
     pub(super) fn open_search_result(&self, space: Id, note: Id) {
-        self.open_work_context(space, note, true);
+        self.open_work_context(space, note, true, None);
     }
 
-    fn open_work_context(&self, space: Id, note: Id, search_result: bool) {
+    fn open_work_context(&self, space: Id, note: Id, search_result: bool, highlight: Option<Id>) {
         let opening = self.begin_open();
         let (w, state) = (self.clone(), self.inner().state.clone());
         glib::spawn_future_local(async move {
@@ -195,9 +199,18 @@ impl Window {
                 .as_ref()
                 .is_some_and(|e| e.space == space && e.note == context);
             if already_open {
+                if context == note
+                    && let Some(highlight) = highlight
+                {
+                    w.jump_to_pdf_highlight(highlight);
+                }
                 w.refresh_work();
             } else {
-                w.open_note_direct(space, context);
+                w.open_note_direct_at_highlight(
+                    space,
+                    context,
+                    highlight.filter(|_| context == note),
+                );
             }
         });
     }

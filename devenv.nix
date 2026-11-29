@@ -293,6 +293,7 @@ in
     pkgs.mold
     pkgs.nodejs
     pkgs.pkg-config
+    pkgs.poppler
     pkgs.poppler-utils
     pkgs.sccache
     pkgs.sqlite

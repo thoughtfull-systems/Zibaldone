@@ -23,8 +23,7 @@ use crate::render::{math_scale, math_svg, mermaid_svg};
 pub use crate::store::Page;
 use crate::{Error, Id, Result};
 
-/// What the notes refer to: the markdown title of each note they link to or embed, and the file of
-/// each image note they embed, with its media type.
+/// The Markdown titles of linked notes and the images or previews to show for embeds.
 #[derive(Clone, Debug, Default)]
 pub struct Refs {
     pub titles: HashMap<Id, String>,

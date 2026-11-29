@@ -209,6 +209,12 @@ No platform differs. Every app renders bodies from the core's parse tree.
 In a display editor, the backslash in a CommonMark punctuation escape hides while the selection is
 away from the escape. The escaped punctuation stays visible.
 
+## Highlight fragments
+
+The [document highlights specification](pdf-highlights.md#links-to-highlights) defines the
+`highlight-` fragment. A wikilink with this fragment still counts as a link to its source file note
+when Zib lists backlinks.
+
 [commonmark]: https://spec.commonmark.org/0.31.2/
 [gfm]: https://github.github.com/gfm/
 [katex]: https://katex.org/

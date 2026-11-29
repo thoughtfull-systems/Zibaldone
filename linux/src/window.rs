@@ -12,7 +12,7 @@ use gtk::{gdk, gio, glib, graphene};
 use zib_core::body;
 use zib_core::editing::{Drawing, LinkTarget};
 use zib_core::render::Kind;
-use zib_core::schema::Value;
+use zib_core::schema::{self, Value};
 use zib_core::search::{Hit, MATCH_END, MATCH_START, Sort};
 use zib_core::sync::{LiveEvent, Selection, SyncState};
 use zib_core::{Channel, Id};
@@ -23,6 +23,7 @@ use crate::editor_widget::{EditorWidget, PasteTarget, SpellingAction};
 use crate::state::State;
 use crate::tables;
 
+mod pdf;
 mod project_pane;
 mod quick_search;
 mod results;
@@ -103,6 +104,16 @@ pub struct Inner {
     back_button: gtk::Button,
     forward_button: gtk::Button,
     open_file: gtk::Button,
+    pdf: RefCell<Option<Rc<pdf::Reader>>>,
+    pdf_highlight: Cell<Option<Id>>,
+    pdf_notes_width: Cell<Option<i32>>,
+    pdf_notes_write: Arc<tokio::sync::Mutex<()>>,
+    pdf_pane: gtk::Stack,
+    pdf_position_saved: RefCell<Option<async_channel::Receiver<()>>>,
+    pdf_source: Cell<Option<pdf::Source>>,
+    pdf_split: gtk::Paned,
+    pdf_status: adw::StatusPage,
+    pdf_toggle: gtk::Button,
     status: gtk::MenuButton,
     editor: RefCell<Option<Editor>>,
     /// Whether the note that opens next takes the focus, as a new note does.
@@ -239,6 +250,8 @@ impl Window {
         let open_file = gtk::Button::from_icon_name("document-open-symbolic");
         open_file.set_tooltip_text(Some("Open the file"));
         open_file.set_visible(false);
+        let pdf_toggle = gtk::Button::with_label("Show notes");
+        pdf_toggle.set_visible(false);
         let back_button = gtk::Button::from_icon_name("go-previous-symbolic");
         back_button.set_tooltip_text(Some("Back"));
         let forward_button = gtk::Button::from_icon_name("go-next-symbolic");
@@ -253,6 +266,7 @@ impl Window {
         content_header.pack_start(&back_button);
         content_header.pack_start(&forward_button);
         content_header.pack_start(&open_file);
+        content_header.pack_start(&pdf_toggle);
         let note_metadata = gtk::MenuButton::builder().label("Note metadata").build();
         note_metadata.set_visible(false);
         content_header.pack_start(&note_metadata);
@@ -316,7 +330,18 @@ impl Window {
             .build();
         let stack = gtk::Stack::new();
         stack.add_named(&empty, Some("empty"));
-        stack.add_named(&project_pane.widget, Some("editor"));
+        let pdf_status = adw::StatusPage::new();
+        let pdf_pane = gtk::Stack::new();
+        pdf_pane.set_visible(false);
+        pdf_pane.add_named(&pdf_status, Some("status"));
+        let pdf_split = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&pdf_pane)
+            .end_child(&project_pane.widget)
+            .resize_end_child(false)
+            .wide_handle(true)
+            .build();
+        stack.add_named(&pdf_split, Some("editor"));
         let content = adw::ToolbarView::new();
         content.add_top_bar(&content_header);
         content.set_content(Some(&stack));
@@ -375,6 +400,16 @@ impl Window {
             back_button,
             forward_button,
             open_file,
+            pdf: RefCell::new(None),
+            pdf_highlight: Cell::new(None),
+            pdf_notes_width: Cell::new(None),
+            pdf_notes_write: Arc::default(),
+            pdf_pane,
+            pdf_position_saved: RefCell::default(),
+            pdf_source: Cell::new(None),
+            pdf_split,
+            pdf_status,
+            pdf_toggle,
             status,
             editor: RefCell::default(),
             focus_body: Cell::new(false),
@@ -555,6 +590,8 @@ impl Window {
         delete.connect_clicked(move |_| w.delete_note());
         let w = self.clone();
         self.inner().open_file.connect_clicked(move |_| w.open_file());
+        let w = self.clone();
+        self.inner().pdf_toggle.connect_clicked(move |_| w.toggle_pdf_notes());
         let w = self.clone();
         self.inner().back_button.connect_clicked(move |_| w.go(true));
         let w = self.clone();
@@ -768,6 +805,10 @@ impl Window {
 
     /// Something in a space changed through sync or a derivation.
     pub fn space_changed(&self, space: Id) {
+        if let Some(reader) = self.inner().pdf.borrow().as_ref().filter(|r| r.source.space == space)
+        {
+            reader.refresh_highlights();
+        }
         self.inner().chat.refresh_resources(self);
         if !self.inner().spaces.borrow().iter().any(|(id, _, _)| *id == space) {
             self.reload_spaces();
@@ -795,7 +836,8 @@ impl Window {
             self.toast(&format!("Zib can't open {uri}"));
             return;
         };
-        let id = rest.split('#').next().unwrap_or("");
+        let (id, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let highlight = zib_core::pdf::highlight_fragment(fragment);
         let Ok(note) = Id::parse(id) else {
             self.toast("That link doesn't name a note");
             return;
@@ -809,7 +851,7 @@ impl Window {
                 return;
             }
             match space {
-                Some(space) => w.open_note(space, note),
+                Some(space) => w.open_note_at_highlight(space, note, highlight),
                 None => w.toast("This machine doesn't hold that note"),
             }
         });
@@ -880,6 +922,10 @@ impl Window {
 
     /// Opens a note in the editor, and adds the open one to the history.
     fn open_note_direct(&self, space: Id, note: Id) {
+        self.open_note_direct_at_highlight(space, note, None);
+    }
+
+    fn open_note_direct_at_highlight(&self, space: Id, note: Id, highlight: Option<Id>) {
         let open = self.inner().editor.borrow().as_ref().map(|e| (e.space, e.note));
         if let Some(open) = open.filter(|&(_, open)| open != note) {
             let mut back = self.inner().back.borrow_mut();
@@ -891,16 +937,22 @@ impl Window {
             self.inner().forward.borrow_mut().clear();
         }
         self.update_history();
-        self.load_note(space, note);
+        self.load_note_at_highlight(space, note, highlight);
     }
 
     /// Opens the shared body and starts live sessions. A newer load discards earlier results.
     fn load_note(&self, space: Id, note: Id) {
+        self.load_note_at_highlight(space, note, None);
+    }
+
+    fn load_note_at_highlight(&self, space: Id, note: Id, highlight: Option<Id>) {
         self.close_editor();
         let session = self.inner().widget.session();
         let w = self.clone();
         let state = self.inner().state.clone();
         glib::spawn_future_local(async move {
+            // An immediate reopen must read the preference after the last toggle saves it.
+            drop(w.inner().pdf_notes_write.lock().await);
             let loaded = core({
                 let state = state.clone();
                 async move {
@@ -908,14 +960,15 @@ impl Window {
                     let body = state.open_body(space, note).await?;
                     let targets: Vec<Id> = body::link_targets(&loaded.body).into_iter().collect();
                     let titles = state.titles(&targets).await;
-                    Ok::<_, zib_core::Error>((loaded, body, titles, fields))
+                    let pdf = pdf::Source::for_note(&state, space, &loaded).await;
+                    Ok::<_, zib_core::Error>((loaded, body, titles, fields, pdf))
                 }
             })
             .await;
             if w.inner().widget.session() != session {
                 return;
             }
-            let (loaded, body, titles, fields) = match loaded {
+            let (loaded, body, titles, fields, pdf) = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     w.toast(&format!("Couldn't open the note: {error}"));
@@ -936,14 +989,19 @@ impl Window {
             widget.set_titles(titles);
             w.show_note_metadata(fields);
             w.refresh_images(false);
-            w.inner()
-                .open_file
-                .set_visible(loaded.type_name == "file" || loaded.type_name == "image");
+            w.inner().open_file.set_visible(matches!(
+                loaded.type_name.as_str(),
+                schema::FILE | schema::IMAGE | schema::PDF
+            ));
             w.update_title();
             w.show_mode();
+            w.set_pdf_source(pdf);
+            if let Some(highlight) = highlight {
+                w.jump_to_pdf_highlight(highlight);
+            }
             w.refresh_work();
             w.refresh_backlinks(true);
-            if w.inner().focus_body.take() {
+            if w.inner().focus_body.take() && pdf.is_none() {
                 widget.grab_focus();
             }
             let session = widget.session();
@@ -987,11 +1045,16 @@ impl Window {
         let w = self.clone();
         let state = self.inner().state.clone();
         glib::spawn_future_local(async move {
-            if let Ok((_, fields)) =
-                core(async move { state.note_with_fields(space, note).await }).await
+            if let Ok((fields, pdf)) = core(async move {
+                let (loaded, fields) = state.note_with_fields(space, note).await?;
+                let pdf = pdf::Source::for_note(&state, space, &loaded).await;
+                Ok::<_, zib_core::Error>((fields, pdf))
+            })
+            .await
                 && w.inner().widget.session() == session
             {
                 w.show_note_metadata(fields);
+                w.set_pdf_source(pdf);
             }
         });
     }
@@ -1146,25 +1209,21 @@ impl Window {
         });
     }
 
-    /// Shows a local preview first, then replaces it with the original once it arrives.
     fn refresh_images(&self, reload: bool) {
         self.refresh_drawings(reload);
-        let widget = self.inner().widget.clone();
+        self.refresh_embed_images(&self.inner().widget, reload);
+    }
+
+    fn refresh_embed_images(&self, widget: &EditorWidget, reload: bool) {
         let (generation, targets) = widget.image_requests(reload);
         for target in targets {
             let (widget, state) = (widget.clone(), self.inner().state.clone());
             glib::spawn_future_local(async move {
-                let preview = core({
-                    let state = state.clone();
-                    async move { state.image_preview(target).await }
+                let texture = embedded_texture(state, target, |preview| {
+                    widget.set_image(generation, target, Some(preview.clone()));
                 })
-                .await
-                .and_then(|path| gdk::Texture::from_filename(path).ok());
-                if preview.is_some() {
-                    widget.set_image(generation, target, preview.clone());
-                }
-                let original = embedded_texture(state, target).await;
-                widget.set_image(generation, target, original.or(preview));
+                .await;
+                widget.set_image(generation, target, texture);
             });
         }
     }
@@ -1263,6 +1322,8 @@ impl Window {
             });
         }
         self.inner().open_file.set_visible(false);
+        self.inner().pdf_highlight.set(None);
+        self.set_pdf_source(None);
         let inner = self.inner();
         inner.backlinks_generation.set(inner.backlinks_generation.get().wrapping_add(1));
         inner.backlinks_restoring.set(false);
@@ -1869,7 +1930,28 @@ impl Window {
 
     fn open_link(&self, target: LinkTarget) {
         match target {
-            LinkTarget::Note(note) => self.open_uri(&format!("zib:note/{note}")),
+            LinkTarget::Note(note) => {
+                let highlight = self.inner().editor.borrow().as_ref().and_then(|editor| {
+                    (editor.type_name == zib_core::schema::PDF_HIGHLIGHT
+                        && editor.fields.iter().any(|(name, value)| {
+                            name == "source-id" && *value == Value::Link(note)
+                        }))
+                    .then_some(editor.note)
+                });
+                let uri = highlight.map_or_else(
+                    || format!("zib:note/{note}"),
+                    |highlight| zib_core::pdf::highlight_uri(note, highlight),
+                );
+                self.open_uri(&uri);
+            }
+            LinkTarget::NoteFragment(note, fragment) => {
+                self.open_uri(&format!("zib:note/{note}#{fragment}"));
+            }
+            LinkTarget::Web(url)
+                if url.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("zib:note/")) =>
+            {
+                self.open_uri(&url);
+            }
             LinkTarget::Web(url) => {
                 let launched =
                     gio::AppInfo::launch_default_for_uri(&url, None::<&gio::AppLaunchContext>);
@@ -1975,23 +2057,7 @@ impl Window {
                 labels.set_titles(titles);
             }
         });
-        let (generation, images) = widget.image_requests(reload);
-        for target in images {
-            let (widget, state) = (widget.clone(), state.clone());
-            glib::spawn_future_local(async move {
-                let preview = core({
-                    let state = state.clone();
-                    async move { state.image_preview(target).await }
-                })
-                .await
-                .and_then(|path| gdk::Texture::from_filename(path).ok());
-                if preview.is_some() {
-                    widget.set_image(generation, target, preview.clone());
-                }
-                let texture = embedded_texture(state, target).await;
-                widget.set_image(generation, target, texture.or(preview));
-            });
-        }
+        self.refresh_embed_images(&widget, reload);
         let (session, drawings) = widget.drawing_requests();
         for drawing in drawings {
             let (widget, state) = (widget.clone(), state.clone());
@@ -2234,18 +2300,20 @@ async fn table_refs(state: Arc<State>, table: &zib_core::body::ListTable) -> tab
     .await
 }
 
-/// The original image, fetching its blob when this machine doesn't hold it yet.
-async fn embedded_texture(state: Arc<State>, target: Id) -> Option<gdk::Texture> {
-    let path = core(async move {
-        let space = state.find_note(target).await?;
-        if state.note(space, target).await.ok()?.type_name != "image" {
-            return None;
-        }
-        let (hash, _) = state.note_file(space, target, "image").await.ok()??;
-        state.blob_path(space, hash).await.ok()
-    })
-    .await?;
-    gdk::Texture::from_filename(&path).ok()
+/// Loads the image for an embed and shows any local fallback while its blob arrives.
+async fn embedded_texture(
+    state: Arc<State>,
+    target: Id,
+    show_preview: impl FnOnce(&gdk::Texture),
+) -> Option<gdk::Texture> {
+    let lookup = state.clone();
+    let image = core(async move { lookup.embed_image(target).await }).await?;
+    let preview = image.preview.and_then(|path| gdk::Texture::from_filename(path).ok());
+    if let Some(preview) = &preview {
+        show_preview(preview);
+    }
+    let path = core(async move { state.blob_path(image.space, image.hash).await }).await;
+    path.ok().and_then(|path| gdk::Texture::from_filename(path).ok()).or(preview)
 }
 
 /// Adds a clipboard image as a note in the current space.

@@ -381,6 +381,7 @@ pub fn table_cell_in_body(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LinkTarget {
     Note(Id),
+    NoteFragment(Id, String),
     Web(String),
 }
 
@@ -388,7 +389,10 @@ pub enum LinkTarget {
 /// `body` falls in.
 pub fn link_at(body: &str, offset: usize) -> Option<LinkTarget> {
     if let Some(link) = body::wikilinks(body).into_iter().find(|l| l.range.contains(&offset)) {
-        return Some(LinkTarget::Note(link.target));
+        return Some(match link.fragment {
+            Some(fragment) => LinkTarget::NoteFragment(link.target, fragment),
+            None => LinkTarget::Note(link.target),
+        });
     }
     let link =
         Parser::new_ext(body, body::options()).into_offset_iter().find_map(|(event, range)| {

@@ -108,6 +108,11 @@ Examples:
 - **Browser.** A web app, when one exists, registers `web+zib` through the browser's protocol
   handler interface.
 
+## Highlight fragments
+
+The [document highlights specification](pdf-highlights.md#links-to-highlights) defines the
+`highlight-` fragment for a file note.
+
 ## Generated occurrence identifiers
 
 Task occurrence notes use a derived version 8 UUID as the

@@ -155,6 +155,8 @@ pub const ARTICLE: &str = "article";
 pub const FILE: &str = "file";
 pub const IMAGE: &str = "image";
 pub const NOTE: &str = "note";
+pub const PDF: &str = "pdf";
+pub const PDF_HIGHLIGHT: &str = "pdf-highlight";
 pub const PROJECT: &str = "project";
 pub const TASK: &str = "task";
 pub const VIDEO: &str = "video";
@@ -172,6 +174,13 @@ pub fn built_in() -> Vec<TypeDef> {
     ];
     let fields = |extra: &[(&str, FieldDef)]| {
         source.iter().chain(extra).map(|(name, def)| ((*name).to_owned(), def.clone())).collect()
+    };
+    let file_fields = |file| {
+        fields(&[
+            ("file", file),
+            ("text", FieldDef::derived("text", "file", SearchMode::Text)),
+            ("thumbnail", FieldDef::derived("thumbnail", "file", SearchMode::None).preview()),
+        ])
     };
     let work_fields = |task| {
         let mut fields: BTreeMap<String, FieldDef> = [
@@ -205,11 +214,7 @@ pub fn built_in() -> Vec<TypeDef> {
         TypeDef { name: ARTICLE.into(), fields: fields(&[]) },
         TypeDef {
             name: FILE.into(),
-            fields: fields(&[
-                ("file", FieldDef::new(Kind::File, SearchMode::None)),
-                ("text", FieldDef::derived("text", "file", SearchMode::Text)),
-                ("thumbnail", FieldDef::derived("thumbnail", "file", SearchMode::None).preview()),
-            ]),
+            fields: file_fields(FieldDef::new(Kind::File, SearchMode::None)),
         },
         TypeDef {
             name: IMAGE.into(),
@@ -219,6 +224,31 @@ pub fn built_in() -> Vec<TypeDef> {
             ]),
         },
         TypeDef { name: NOTE.into(), fields: BTreeMap::new() },
+        TypeDef {
+            name: PDF.into(),
+            fields: file_fields(
+                FieldDef::new(Kind::File, SearchMode::None).accepting(crate::pdf::MEDIA_TYPE),
+            ),
+        },
+        TypeDef {
+            name: PDF_HIGHLIGHT.into(),
+            fields: [
+                ("file-hash", FieldDef::new(Kind::Text, SearchMode::None)),
+                ("page", FieldDef::new(Kind::Integer, SearchMode::Filter)),
+                ("quote", FieldDef::new(Kind::Text, SearchMode::Text)),
+                (
+                    "rectangles",
+                    FieldDef {
+                        item: Some(Kind::Integer),
+                        ..FieldDef::new(Kind::List, SearchMode::None)
+                    },
+                ),
+                ("source-id", FieldDef::new(Kind::Link, SearchMode::Filter)),
+            ]
+            .into_iter()
+            .map(|(name, field)| (name.into(), field))
+            .collect(),
+        },
         TypeDef { name: PROJECT.into(), fields: work_fields(false) },
         TypeDef { name: TASK.into(), fields: work_fields(true) },
         TypeDef { name: VIDEO.into(), fields: fields(&[]) },

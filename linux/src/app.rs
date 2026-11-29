@@ -43,7 +43,9 @@ pub fn run(state: Arc<State>, runtime: tokio::runtime::Handle) -> glib::ExitCode
     app.connect_startup(move |app| startup(app, state.clone()));
     // The app runs without a window, so `activate` from GApplication has nothing to do.
     app.connect_activate(|_| {});
-    app.run_with_args::<&str>(&[])
+    let exit = app.run_with_args::<&str>(&[]);
+    Window::finish_pdf_rendering();
+    exit
 }
 
 fn startup(app: &adw::Application, state: Arc<State>) {
@@ -132,6 +134,7 @@ fn request_quit(app: adw::Application, window: Option<Window>) {
             }
             window.finish_search_pane().await;
             window.finish_project_pane().await;
+            window.finish_pdf_reading_position().await;
         }
         app.quit();
     });

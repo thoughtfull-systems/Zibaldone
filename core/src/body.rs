@@ -24,7 +24,7 @@ pub struct WikiLink {
     pub range: Range<usize>,
     pub embed: bool,
     pub target: Id,
-    /// The fragment after `#` in the target, which nothing interprets yet.
+    /// The fragment after `#` in the target.
     pub fragment: Option<String>,
     /// The label, with its escapes removed, if the link has one.
     pub label: Option<String>,

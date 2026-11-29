@@ -1,4 +1,4 @@
-//! Browser captures and their representation as article, file, image, and video notes.
+//! Browser captures and their representation as article, image, PDF, and video notes.
 
 use std::collections::HashSet;
 
@@ -90,7 +90,7 @@ impl Pdf {
         Ok(())
     }
 
-    /// Stages an ordinary file note with the source details in its fields.
+    /// Stages a PDF note with the source details in its fields.
     pub fn stage(
         &self,
         space: &mut Space,
@@ -106,8 +106,8 @@ impl Pdf {
         fields.push(("file", Value::File(hash)));
         let body = format!("{}\n\n", self.name.trim());
         let mut staged = space.stage_import()?;
-        staged.add_file(hash, self.bytes.len() as u64, "application/pdf")?;
-        staged.insert_note(self.note, schema::FILE, &body, &fields)?;
+        staged.add_file(hash, self.bytes.len() as u64, crate::pdf::MEDIA_TYPE)?;
+        staged.insert_note(self.note, schema::PDF, &body, &fields)?;
         staged.commit();
         Ok(staged)
     }

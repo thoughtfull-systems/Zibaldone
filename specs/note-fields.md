@@ -74,6 +74,18 @@ replaced or ended rule stores `superseded-on`. Search indexes `recurrence-on` an
 winning outcome action on occurrences. Series tasks store `recurrence` as a boolean flag. The
 [recurring tasks specification][recurrence] defines these values.
 
+## Highlight fields
+
+A PDF highlight stores `file-hash` and `quote` as text, `page` as an integer, `rectangles` as a list
+of integers, and `source-id` as a link. The [PDF highlights specification](pdf-highlights.md)
+defines these values.
+
+## Fields for documents
+
+The `pdf` type also defines `file`, `text`, `thumbnail`, and the source fields `authors`,
+`captured-at`, `published-on`, and `url`. The [built-in types][types] specification defines their
+kinds and meanings.
+
 [decision]: ../decisions/ZIB0026-name-date-and-timestamp-fields.md
 [recurrence]: recurring-tasks.md
 [types]: built-in-types.md

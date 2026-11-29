@@ -91,7 +91,7 @@ impl State {
                     return Err(Error::NotFound(format!("PDF {} was deleted", pdf.note)));
                 }
                 if let Ok(note) = space.note(pdf.note) {
-                    if note.type_name != schema::FILE {
+                    if zib_core::pdf::file_hash(&space, &note).is_none() {
                         return Err(Error::NoteChanged(pdf.note));
                     }
                     result.space = id;
@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn imports_an_original_pdf_as_a_durable_file_note() {
+    async fn imports_an_original_pdf_as_a_durable_pdf_note() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = Dirs::under(temp.path());
         let state = State::for_test(dirs.clone()).await.unwrap();
@@ -289,7 +289,7 @@ mod tests {
         let state = State::for_test(dirs).await.unwrap();
         assert_eq!(state.import_web_pdf(pdf.clone()).await.unwrap(), imported);
         let (file, fields) = state.note_with_fields(space, note).await.unwrap();
-        assert_eq!(file.type_name, schema::FILE);
+        assert_eq!(file.type_name, schema::PDF);
         assert_eq!(file.body, "Saved PDF.pdf\n\n");
         assert!(
             fields.contains(&(
@@ -303,6 +303,19 @@ mod tests {
         let (hash, media) = state.note_file(space, note, "file").await.unwrap().unwrap();
         assert_eq!(media, "application/pdf");
         assert_eq!(state.blobs(space).read(hash).unwrap(), pdf.bytes);
+
+        let legacy = {
+            let space = state.space(space).await.unwrap();
+            let mut space = space.lock().await;
+            let id = space.create_note(schema::FILE, "Earlier PDF").unwrap();
+            space.set_field(id, "file", &Value::File(hash)).unwrap();
+            id
+        };
+        let retry = Pdf { note: legacy, ..pdf.clone() };
+        assert_eq!(state.import_web_pdf(retry).await.unwrap().note, legacy);
+        let old = state.note(space, legacy).await.unwrap();
+        assert_eq!(old.type_name, schema::FILE);
+        assert_eq!(old.body, "Earlier PDF");
 
         let original = state.create_note(space, "Words to print").await.unwrap();
         let pdf = Pdf {

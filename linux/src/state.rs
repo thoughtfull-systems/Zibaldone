@@ -15,6 +15,7 @@ use zib_core::files::{self, Blobs, GarbageRecords};
 use zib_core::instance::NoteRead;
 use zib_core::net::{Nearby, Network, Node, OpenNote, Pairing};
 use zib_core::pairing::{Invite, Paired, Party};
+use zib_core::pdf;
 use zib_core::render::{Image, Kind, Renderer};
 use zib_core::schema::{self, Value};
 use zib_core::search::{Hit, Index, Sort, field_names, search_indexes, search_titles};
@@ -36,6 +37,8 @@ pub const POLICY: Policy = Policy::All;
 const BACKLINKS_HEIGHT: &str = "linux.backlinks-height";
 /// The pet name of the space that a new machine starts with.
 const DEFAULT_SPACE: &str = "Default";
+/// The note setting that keeps a PDF's notes pane open.
+const PDF_NOTES_VISIBLE: &str = "linux.pdf-notes-visible";
 /// How many times a machine tries to receive a space that another shared with it while pairing.
 const RECEIVE_TRIES: u32 = 6;
 /// How long the instance gathers changes made on the machine before it syncs them.
@@ -107,6 +110,14 @@ impl From<NoteRow> for Hit {
             snippet: String::new(),
         }
     }
+}
+
+/// An image or a PDF's first-page preview for an embed.
+pub(crate) struct EmbedImage {
+    pub space: Id,
+    pub hash: FileHash,
+    pub media: String,
+    pub preview: Option<PathBuf>,
 }
 
 /// The running instance.
@@ -639,6 +650,53 @@ impl State {
         Ok(())
     }
 
+    pub(crate) async fn pdf_notes_visible(&self, space: Id, note: Id) -> Result<bool> {
+        let space = self.space(space).await?;
+        let space = space.lock().await;
+        Ok(space.setting(Some(note), PDF_NOTES_VISIBLE)? == Some(true.into()))
+    }
+
+    pub(crate) async fn set_pdf_notes_visible(
+        &self,
+        space_id: Id,
+        note: Id,
+        visible: bool,
+    ) -> Result<()> {
+        let store = self.store.lock().await;
+        let space = self.space(space_id).await?;
+        let mut space = space.lock().await;
+        space.set_setting(Some(note), PDF_NOTES_VISIBLE, visible)?;
+        let saved = store.save_space(&space);
+        self.changed_here(space_id);
+        saved
+    }
+
+    pub(crate) async fn pdf_reading_position(
+        &self,
+        space: Id,
+        note: Id,
+        hash: FileHash,
+    ) -> Option<pdf::ReadingPosition> {
+        self.space(space).await.ok()?.lock().await.pdf_reading_position(note, hash)
+    }
+
+    pub(crate) async fn set_pdf_reading_position(
+        &self,
+        space_id: Id,
+        note: Id,
+        hash: FileHash,
+        position: pdf::ReadingPosition,
+    ) -> Result<()> {
+        let store = self.store.lock().await;
+        let space = self.space(space_id).await?;
+        let mut space = space.lock().await;
+        if space.set_pdf_reading_position(note, hash, position)? {
+            self.changed_here(space_id);
+            store.save_space(&space)?;
+        }
+        Ok(())
+    }
+
     /// Records that an editor changed a note's body directly: updates its metadata and its place
     /// in the search index, and has the space saved and synced.
     pub async fn body_edited(&self, space_id: Id, id: Id) -> Result<()> {
@@ -851,22 +909,73 @@ impl State {
         Ok(Some((hash, media)))
     }
 
-    /// An image already on this machine: its original, or its thumbnail while the original arrives.
-    pub async fn image_preview(&self, target: Id) -> Option<PathBuf> {
-        let space = self.find_note(target).await?;
-        if self.note(space, target).await.ok()?.type_name != "image" {
+    /// The local thumbnail for this exact version of a file.
+    pub(crate) async fn file_thumbnail(
+        &self,
+        space_id: Id,
+        note: Id,
+        file: FileHash,
+    ) -> Option<PathBuf> {
+        let space = self.space(space_id).await.ok()?;
+        let space = space.lock().await;
+        let note = space.note(note).ok()?;
+        if note.field(&space, "file") != Some(Value::File(file)) {
             return None;
         }
-        let blobs = self.blobs(space);
-        // The original takes precedence over the thumbnail, regardless of their names.
-        for field in ["image", "thumbnail"] {
-            if let Some((hash, _)) = self.note_file(space, target, field).await.ok()?
-                && blobs.has(hash)
-            {
-                return Some(blobs.path(hash));
-            }
-        }
-        None
+        let Value::File(hash) = note.field(&space, "thumbnail")? else { return None };
+        let blobs = self.blobs(space_id);
+        blobs.has(hash).then(|| blobs.path(hash))
+    }
+
+    pub(crate) async fn pdf_highlights(
+        &self,
+        space: Id,
+        note: Id,
+        hash: FileHash,
+    ) -> Result<Vec<pdf::Highlight>> {
+        Ok(self.space(space).await?.lock().await.pdf_highlights(note, hash))
+    }
+
+    pub(crate) async fn add_pdf_highlight(
+        &self,
+        space_id: Id,
+        note: Id,
+        hash: FileHash,
+        selection: pdf::Selection,
+    ) -> Result<Id> {
+        let store = self.store.lock().await;
+        let space = self.space(space_id).await?;
+        let mut space = space.lock().await;
+        let highlight = space.add_pdf_highlight(note, hash, selection)?;
+        self.reindex_note(space_id, &space, highlight);
+        self.changed_here(space_id);
+        self.send_ui(UiEvent::Changed(space_id));
+        store.save_space(&space)?;
+        Ok(highlight)
+    }
+
+    pub(crate) async fn embed_image(&self, target: Id) -> Option<EmbedImage> {
+        let space_id = self.find_note(target).await?;
+        let space = self.space(space_id).await.ok()?;
+        let space = space.lock().await;
+        let note = space.note(target).ok()?;
+        let file = |field| match note.field(&space, field) {
+            Some(Value::File(hash)) => Some(hash),
+            _ => None,
+        };
+        let original = match note.type_name.as_str() {
+            schema::IMAGE => file("image"),
+            _ if pdf::file_hash(&space, &note).is_some() => None,
+            _ => return None,
+        };
+        let thumbnail = file("thumbnail");
+        let hash = original.or(thumbnail)?;
+        let blobs = self.blobs(space_id);
+        let preview = thumbnail
+            .filter(|thumb| *thumb != hash && !blobs.has(hash) && blobs.has(*thumb))
+            .map(|thumb| blobs.path(thumb));
+        let media = space.file(hash).map(|file| file.media_type).unwrap_or_default();
+        Some(EmbedImage { space: space_id, hash, media, preview })
     }
 
     /// Prints notes to a PDF, as the instance specification's `print` request describes: each note
@@ -912,17 +1021,13 @@ impl State {
                 if refs.images.contains_key(&link.target) {
                     continue;
                 }
-                let Some(space) = self.find_note(link.target).await else { continue };
-                let Ok(Some((hash, media))) = self.note_file(space, link.target, "image").await
-                else {
-                    continue;
-                };
+                let Some(image) = self.embed_image(link.target).await else { continue };
                 if let Ok(data) = self
-                    .blob_path(space, hash)
+                    .blob_path(image.space, image.hash)
                     .await
                     .and_then(|path| std::fs::read(&path).map_err(|e| Error::io(path, e)))
                 {
-                    refs.images.insert(link.target, (data, media));
+                    refs.images.insert(link.target, (data, image.media));
                 }
             }
         }

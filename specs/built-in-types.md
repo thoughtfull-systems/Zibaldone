@@ -142,3 +142,27 @@ A recurring task occurrence uses the `task` type and stores its series link in `
 fields include `recurrence` as a boolean, `recurrence-on`, `skipped-on`, and `superseded-on` as
 dates, and `series-id` as a link. These fields use search mode `filter`. The
 [recurring tasks specification](recurring-tasks.md) defines their storage and search behavior.
+
+## `pdf-highlight`
+
+A text highlight in a PDF file. It has no preview. The
+[PDF highlights specification](pdf-highlights.md) defines its fields and their search modes.
+
+## `pdf`
+
+A PDF imported from a local file or captured from the web. Current imports with media type
+`application/pdf` create a `pdf` note. Earlier captures that use the `file` type keep their type and
+open in the same reader.
+
+- **`file`** holds the original document. It accepts `application/pdf` and has search mode `none`.
+- **`text`** derives text from `file` using the `text` derivation. Its search mode is `text`.
+- **`thumbnail`** uses the `thumbnail` derivation on `file`. The result is the type's preview, with
+  search mode `none`.
+
+The type defines `authors`, `captured-at`, `published-on`, and `url` with the same kinds and search
+modes as `article`. Local imports and web captures use the filename as the initial note title.
+
+An embed of a `pdf` note shows the first page using `thumbnail`. Activating the preview opens the
+reader. If the preview is unavailable, the embed shows the note's title or its explicit label as a
+link. The same preview works for an earlier `file` note whose attachment has media type
+`application/pdf`.

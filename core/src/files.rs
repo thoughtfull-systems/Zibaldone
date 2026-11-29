@@ -105,9 +105,8 @@ impl Blobs {
     }
 }
 
-/// Adds a file to a space as one note, as the built-in types specification describes: an `image`
-/// note for an image, and a `file` note otherwise, with the file's name as its title. The blob
-/// must already be in `blobs`.
+/// Adds a file to a space as an `image`, `pdf`, or `file` note, with its name as the title.
+/// The blob must already be in `blobs`.
 pub fn add_file_note(
     space: &mut Space,
     hash: FileHash,
@@ -117,6 +116,8 @@ pub fn add_file_note(
 ) -> Result<Id> {
     let (type_name, field) = if media_type.starts_with("image/") {
         (schema::IMAGE, "image")
+    } else if media_type == crate::pdf::MEDIA_TYPE {
+        (schema::PDF, "file")
     } else {
         (schema::FILE, "file")
     };
@@ -291,7 +292,7 @@ mod tests {
         assert_eq!(hash, FileHash::of(b"%PDF fake"));
         let note = add_file_note(&mut space, hash, size, "report.pdf", "application/pdf").unwrap();
         assert_eq!(space.title(note).unwrap().plain, "report.pdf");
-        assert_eq!(space.note(note).unwrap().type_name, "file");
+        assert_eq!(space.note(note).unwrap().type_name, schema::PDF);
 
         let pending = pending_derivations(&space, &blobs);
         assert_eq!(pending.len(), 2);
@@ -303,6 +304,10 @@ mod tests {
             add_file_note(&mut space, blobs.add_bytes(b"png").unwrap(), 3, "a.png", "image/png")
                 .unwrap();
         assert_eq!(space.note(image).unwrap().type_name, "image");
+        let generic =
+            add_file_note(&mut space, blobs.add_bytes(b"txt").unwrap(), 3, "a.txt", "text/plain")
+                .unwrap();
+        assert_eq!(space.note(generic).unwrap().type_name, schema::FILE);
     }
 
     #[test]

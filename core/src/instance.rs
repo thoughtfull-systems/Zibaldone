@@ -68,7 +68,7 @@ pub enum Request {
     WriteNote { id: u64, note: Id, body: String, expected: String },
     /// Saves an article and its images together.
     ImportWebClip { id: u64, clip: Clip, images: Vec<Asset> },
-    /// Saves an original PDF from the browser as a file note.
+    /// Saves an original PDF from the browser as a PDF note.
     ImportWebPdf { id: u64, pdf: Pdf },
     /// Prints notes to a PDF file.
     Print {
