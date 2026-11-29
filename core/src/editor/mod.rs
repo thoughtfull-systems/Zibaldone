@@ -355,22 +355,28 @@ impl Editor {
     /// cancel the paste instead of replacing newer text. Each paste is one undo step.
     pub fn paste(&mut self, target: &EditTarget, text: &str) -> bool {
         self.refresh();
+        let Some(selection) = self.paste_selection(target) else {
+            return false;
+        };
+        self.place(selection);
+        self.replace(selection.range(), text, true);
+        true
+    }
+
+    /// Whether a paste can still replace the text it started with.
+    pub fn can_paste(&mut self, target: &EditTarget) -> bool {
+        self.refresh();
+        self.paste_selection(target).is_some()
+    }
+
+    fn paste_selection(&self, target: &EditTarget) -> Option<Selection> {
         let selection = match &target.cursors {
             Some((anchor, head)) => {
-                let (Some(anchor), Some(head)) = (self.find(anchor), self.find(head)) else {
-                    return false;
-                };
-                Selection { anchor, head }
+                Selection { anchor: self.find(anchor)?, head: self.find(head)? }
             }
             None => target.selection,
         };
-        let range = selection.range();
-        if self.text.get(range.clone()) != Some(&target.expected) {
-            return false;
-        }
-        self.place(selection);
-        self.replace(range, text, true);
-        true
+        (self.text.get(selection.range()) == Some(&target.expected)).then_some(selection)
     }
 
     pub fn selected_text(&self) -> &str {

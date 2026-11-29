@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 mod drawings;
 mod presence;
@@ -17,11 +18,14 @@ use adw::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, pango};
 use zib_core::Id;
+use zib_core::clipboard::{Fragment, MIME, formatted_selection};
 use zib_core::editing::{Drawing, LinkTarget, link_at};
 use zib_core::editor::display::{Display, ImageSize, Look, Rendered, Shape};
 use zib_core::editor::{Direction, EditTarget, Editor, ListKey, Unit};
 
 use crate::checkbox;
+use crate::clipboard;
+use crate::state::State;
 
 /// Space around the text, in pixels, as the text view has.
 const MARGIN_SIDES: f64 = 24.0;
@@ -194,7 +198,8 @@ mod imp {
     use zib_core::editor::{Editor, Unit};
 
     use super::{
-        Drawing, HashMap, HashSet, Line, LinkTarget, PasteTarget, drawings, spelling, tables,
+        Arc, Drawing, Fragment, HashMap, HashSet, Line, LinkTarget, PasteTarget, State, drawings,
+        spelling, tables,
     };
 
     type Callback<T> = RefCell<Option<Box<dyn Fn(T)>>>;
@@ -211,6 +216,8 @@ mod imp {
         pub asked_images: RefCell<HashSet<zib_core::Id>>,
         pub image_generation: Cell<u64>,
         pub session: Cell<u64>,
+        pub clipboard_state: RefCell<Option<Arc<State>>>,
+        pub paste_fragment: Callback<(Fragment, PasteTarget)>,
         pub paste_image: Callback<(gtk::gdk::Clipboard, PasteTarget)>,
         pub lines: RefCell<Vec<Line>>,
         /// The note's viewport controls its trailing scroll space, including after a resize.
@@ -366,6 +373,16 @@ impl EditorWidget {
         self.edit(|e| {
             e.insert_link(range, expected, target);
         });
+    }
+
+    pub(crate) fn set_clipboard_state(&self, state: Arc<State>) {
+        self.imp().clipboard_state.replace(Some(state));
+    }
+
+    pub(crate) fn connect_paste_fragment(&self, f: impl Fn(Fragment, PasteTarget) + 'static) {
+        *self.imp().paste_fragment.borrow_mut() = Some(Box::new(move |(fragment, target)| {
+            f(fragment, target);
+        }));
     }
 
     pub fn connect_paste_image(&self, f: impl Fn(gdk::Clipboard, PasteTarget) + 'static) {
@@ -1443,13 +1460,11 @@ impl EditorWidget {
                 e.redo();
             }),
             gdk::Key::c | gdk::Key::Insert if control => self.copy(),
-            gdk::Key::x if control => {
-                let mut cut = String::new();
-                self.edit(|e| cut = e.cut());
-                if !cut.is_empty() {
-                    self.clipboard().set_text(&cut);
+            gdk::Key::x if control => self.edit(|e| {
+                if self.copy_selection(e) {
+                    e.cut();
                 }
-            }
+            }),
             gdk::Key::v if control => self.paste(&self.clipboard()),
             gdk::Key::Insert if shift => self.paste(&self.clipboard()),
             _ => return glib::Propagation::Proceed,
@@ -1508,10 +1523,21 @@ impl EditorWidget {
     }
 
     fn copy(&self) {
-        let selected = self.imp().editor.borrow().as_ref().map(|e| e.selected_text().to_owned());
-        if let Some(selected) = selected.filter(|s| !s.is_empty()) {
-            self.clipboard().set_text(&selected);
+        if let Some(editor) = self.imp().editor.borrow().as_ref() {
+            self.copy_selection(editor);
         }
+    }
+
+    fn copy_selection(&self, editor: &Editor) -> bool {
+        if editor.selection().is_empty() {
+            return false;
+        }
+        clipboard::copy(
+            &self.clipboard(),
+            editor.selected_text(),
+            formatted_selection(editor.text(), editor.selection().range()),
+            self.imp().clipboard_state.borrow().clone(),
+        )
     }
 
     fn paste(&self, clipboard: &gdk::Clipboard) {
@@ -1523,26 +1549,61 @@ impl EditorWidget {
             selection: editor.edit_target(),
         });
         let Some(target) = target else { return };
-        if image_only(clipboard.formats())
+        let formats = clipboard.formats();
+        let rich = formats.contain_mime_type(MIME);
+        if !rich
+            && image_only(formats)
             && let Some(paste) = self.imp().paste_image.borrow().as_ref()
         {
             paste((clipboard.clone(), target));
             return;
         }
         let w = self.clone();
-        clipboard.read_text_async(None::<&gtk::gio::Cancellable>, move |text| {
-            if let Ok(Some(text)) = text {
+        let clipboard = clipboard.clone();
+        glib::spawn_future_local(async move {
+            if rich && let Some(fragment) = clipboard::read(&clipboard).await {
+                if !w.accepts_paste(&target) {
+                    return;
+                }
+                if !fragment.images.is_empty()
+                    && let Some(paste) = w.imp().paste_fragment.borrow().as_ref()
+                {
+                    paste((fragment, target));
+                } else {
+                    w.paste_text(&target, &fragment.markdown);
+                }
+            } else if let Ok(Some(text)) = clipboard.read_text_future().await {
                 w.paste_text(&target, &text);
             }
         });
     }
 
     fn paste_text(&self, target: &PasteTarget, text: &str) {
-        if target.session == self.session() {
+        if self.accepts_paste(target) {
             self.edit(|e| {
                 e.paste(&target.selection, text);
             });
         }
+    }
+
+    pub(crate) fn paste_prepared<'a, E>(
+        &self,
+        target: &PasteTarget,
+        import: impl FnOnce() -> Result<&'a str, E>,
+    ) -> Result<bool, E> {
+        let mut result = Ok(false);
+        if self.accepts_paste(target) {
+            self.edit(|editor| {
+                if editor.can_paste(&target.selection) {
+                    result = import().map(|text| editor.paste(&target.selection, text));
+                }
+            });
+        }
+        result
+    }
+
+    fn accepts_paste(&self, target: &PasteTarget) -> bool {
+        target.session == self.session() && !self.imp().read_only.get()
     }
 
     fn pressed(&self, gesture: &gtk::GestureClick, count: i32, x: f64, y: f64) {

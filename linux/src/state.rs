@@ -27,6 +27,7 @@ use zib_core::{Channel, Error, Id, Result, Space};
 use crate::derive;
 
 mod agent;
+mod clipboard;
 pub(crate) mod searches;
 mod tasks;
 mod web_clip;

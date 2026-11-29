@@ -10,6 +10,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, graphene};
 use zib_core::body;
+use zib_core::clipboard::Fragment;
 use zib_core::editing::{Drawing, LinkTarget};
 use zib_core::render::Kind;
 use zib_core::schema::{self, Value};
@@ -439,6 +440,7 @@ impl Window {
         this.connect_chat_width();
         this.connect_files();
         let widget = &this.inner().widget;
+        widget.set_clipboard_state(this.inner().state.clone());
         let w = this.clone();
         widget.connect_spelling_word(move |action, word| match action {
             SpellingAction::AddToSpace => w.spelling_dictionary(Some(word)),
@@ -454,6 +456,13 @@ impl Window {
         let w = this.clone();
         widget.connect_paste_image(move |clipboard, target| {
             w.paste_image(clipboard, target);
+        });
+        let w = this.clone();
+        widget.connect_paste_fragment(move |fragment, target| {
+            let Some(space) = w.inner().editor.borrow().as_ref().map(|e| e.space) else {
+                return;
+            };
+            w.paste_fragment(w.inner().widget.clone(), Some(space), fragment, target);
         });
         this.update_history();
         this.reload_spaces();
@@ -1553,6 +1562,46 @@ impl Window {
         });
     }
 
+    fn paste_fragment(
+        &self,
+        widget: EditorWidget,
+        space: Option<Id>,
+        fragment: Fragment,
+        target: PasteTarget,
+    ) {
+        let w = self.clone();
+        let state = self.inner().state.clone();
+        glib::spawn_future_local(async move {
+            let space = if let Some(space) = space {
+                space
+            } else {
+                let lookup = state.clone();
+                let spaces = core(async move { lookup.spaces().await }).await;
+                let Some(space) =
+                    crate::chat::choose_destination(&w, &spaces, "Pasted images").await
+                else {
+                    return;
+                };
+                space
+            };
+            let destination = state.clone();
+            let result =
+                core(async move { destination.prepare_clipboard_paste(space, fragment).await })
+                    .await
+                    .and_then(|mut prepared| {
+                        widget.paste_prepared(&target, || prepared.import_images(&state))
+                    });
+            match result {
+                Ok(true) => {
+                    w.reload_notes();
+                    let _ = core(async move { state.derive(space).await }).await;
+                }
+                Ok(false) => {}
+                Err(error) => w.toast(&format!("Couldn't paste the selection: {error}")),
+            }
+        });
+    }
+
     /// Opens the file a `file` or `image` note holds in the desktop's app for it.
     fn open_file(&self) {
         let Some((space, note, type_name)) =
@@ -2015,12 +2064,17 @@ impl Window {
 
     /// Connects the same link, image, table, and drawing features for detached markdown editors.
     pub(crate) fn connect_aux_editor(&self, widget: &EditorWidget, editable: bool) {
+        widget.set_clipboard_state(self.inner().state.clone());
         let w = self.clone();
         widget.connect_open_link(move |target| w.open_link(target));
         if !editable {
             return;
         }
         self.connect_link_picker(widget);
+        let (w, editing) = (self.clone(), widget.clone());
+        widget.connect_paste_fragment(move |fragment, target| {
+            w.paste_fragment(editing.clone(), None, fragment, target);
+        });
         let (w, editing) = (self.clone(), widget.clone());
         widget.connect_paste_image(move |clipboard, target| {
             let (w, editing) = (w.clone(), editing.clone());

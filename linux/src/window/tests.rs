@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use zib_core::channel::Dirs;
 
 use super::*;
@@ -13,6 +15,105 @@ fn editor_keys(widget: &EditorWidget) -> gtk::EventControllerKey {
 
 fn input(widget: &EditorWidget) -> gtk::IMContext {
     editor_keys(widget).im_context().expect("the editor's input method")
+}
+
+#[test]
+fn clipboard_copies_formatted_text_and_images_between_instances() {
+    init_gtk();
+    let runtime = crate::app::test_runtime();
+    let source_root = tempfile::tempdir().unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(16, 24).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    let (source, source_space, source_note, original, selection, other, other_space, destination) =
+        runtime.block_on(async {
+            let source = State::for_test(Dirs::under(source_root.path())).await.unwrap();
+            let space = source.spaces().await[0].0;
+            let original = source
+                .add_bytes(space, png.clone(), "Original.png".into(), "image/png".into())
+                .await
+                .unwrap();
+            let selection = format!("## Heading\n\n**Before** ![[{original}|Caption]] after\n");
+            let note = source.create_note(space, &selection).await.unwrap();
+            let other = State::for_test(Dirs::under(other_root.path())).await.unwrap();
+            let other_space = other.spaces().await[0].0;
+            let destination = other.create_note(other_space, "Before paste").await.unwrap();
+            (source, space, note, original, selection, other, other_space, destination)
+        });
+    let app = adw::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let source = Window::new(&app, source);
+    let destination_window = Window::new(&app, other.clone());
+    let display = gdk::Display::open(None).expect("a separate Wayland clipboard connection");
+    destination_window.gtk_window().set_display(&display);
+    let press =
+        |window: &Window, key| {
+            assert!(editor_keys(&window.inner().widget).emit_by_name::<bool>(
+                "key-pressed",
+                &[&key, &0u32, &gdk::ModifierType::CONTROL_MASK],
+            ));
+        };
+
+    present(&source.gtk_window());
+    until(|| source.gtk_window().is_active());
+    source.open_note(source_space, source_note);
+    until(|| source.inner().widget.text().as_deref() == Some(&selection));
+    assert!(source.inner().widget.grab_focus());
+    press(&source, gdk::Key::a);
+    // Wayland needs a real key event before GTK can offer the clipboard to another client.
+    let copy = Command::new("wtype").args(["-M", "ctrl", "-k", "c", "-m", "ctrl"]).status();
+    assert!(copy.unwrap().success());
+    let clipboard = source.inner().widget.clipboard();
+    until(|| clipboard.formats().contain_mime_type(zib_core::clipboard::MIME));
+
+    present(&destination_window.gtk_window());
+    destination_window.open_note(other_space, destination);
+    let widget = &destination_window.inner().widget;
+    until(|| widget.text().as_deref() == Some("Before paste"));
+    let clipboard = widget.clipboard();
+    until(|| clipboard.formats().contain_mime_type(zib_core::clipboard::MIME));
+    assert!(!clipboard.is_local());
+    let copied = Rc::new(RefCell::new(None));
+    glib::spawn_future_local({
+        let copied = copied.clone();
+        async move {
+            let plain = clipboard.read_text_future().await.unwrap().unwrap();
+            let (stream, _) =
+                clipboard.read_future(&["text/html"], glib::Priority::DEFAULT).await.unwrap();
+            let (bytes, len, error) =
+                stream.read_all_future(vec![0; 4096], glib::Priority::DEFAULT).await.unwrap();
+            assert!(error.is_none());
+            copied.replace(Some((plain, String::from_utf8(bytes[..len].to_vec()).unwrap())));
+        }
+    });
+    until(|| copied.borrow().is_some());
+    let (plain, html) = copied.take().unwrap();
+    assert_eq!(plain.as_str(), selection);
+    assert!(html.contains("<h2>Heading</h2><p><strong>Before</strong> <img"));
+    assert!(html.contains("src=\"data:image/png;base64,"));
+    assert!(html.contains("alt=\"Caption\"> after"));
+
+    press(&destination_window, gdk::Key::a);
+    press(&destination_window, gdk::Key::v);
+    until(|| widget.text().is_some_and(|text| text.contains("Caption")));
+    let pasted = widget.text().unwrap();
+    let image = body::wikilinks(&pasted)[0].target;
+    assert_ne!(image, original);
+    assert_eq!(pasted, selection.replace(&original.to_string(), &image.to_string()));
+    runtime.block_on(async {
+        let (hash, media) = other.note_file(other_space, image, "image").await.unwrap().unwrap();
+        assert_eq!(media, "image/png");
+        let path = other.blob_path(other_space, hash).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), png);
+    });
+
+    press(&destination_window, gdk::Key::z);
+    assert_eq!(widget.text().as_deref(), Some("Before paste"));
+    press(&destination_window, gdk::Key::v);
+    until(|| widget.text().as_deref() == Some(&pasted));
+    destination_window.gtk_window().close();
+    source.gtk_window().close();
 }
 
 fn descendants(root: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {

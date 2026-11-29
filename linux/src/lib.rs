@@ -6,6 +6,7 @@ pub mod app;
 pub mod bottom_pane;
 pub mod chat;
 mod checkbox;
+mod clipboard;
 pub mod derive;
 pub mod editor_widget;
 pub mod icon;

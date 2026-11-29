@@ -8,6 +8,7 @@ pub mod agent;
 pub mod base32;
 pub mod body;
 pub mod channel;
+pub mod clipboard;
 pub mod editing;
 pub mod editor;
 pub mod error;
