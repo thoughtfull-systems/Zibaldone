@@ -130,6 +130,10 @@ a `Draft` heading. Stopped and failed turns show their status.
 A transcript is an ordinary editable note. Editing it never changes a live session. The sidebar has
 no operation to load or continue a transcript, and no switcher or recent-session limit.
 
+The agent instructions tell the model to escape dollar signs in prices. The sidebar and new
+transcripts also escape price markers in reply prose when the markdown parser pairs them as inline
+math. The session keeps the original reply text.
+
 A web search result adds clickable source links to its tool activity in the transcript.
 
 ## Platforms

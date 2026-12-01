@@ -48,8 +48,31 @@ struct Inner {
 struct TurnView {
     assistant_heading: gtk::Label,
     reply: EditorWidget,
+    reply_source: String,
     tools: EditorWidget,
     user: EditorWidget,
+}
+
+impl TurnView {
+    fn new(window: &Window, history: &gtk::Box, message: &str) -> Self {
+        let user = readonly(window, message);
+        let reply = readonly(window, "");
+        let tools = readonly(window, "");
+        let assistant_heading = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .build();
+        assistant_heading.add_css_class("heading");
+        let user_heading = gtk::Label::builder().label("You").xalign(0.0).build();
+        user_heading.add_css_class("heading");
+        history.append(&user_heading);
+        history.append(&user);
+        history.append(&assistant_heading);
+        history.append(&reply);
+        history.append(&tools);
+        Self { assistant_heading, reply, reply_source: String::new(), tools, user }
+    }
 }
 
 impl Chat {
@@ -474,37 +497,20 @@ impl Chat {
         let mut views = self.0.views.borrow_mut();
         for (index, turn) in session.turns.iter().enumerate() {
             if views.len() == index {
-                let user = readonly(window, &turn.message);
-                let reply = readonly(window, "");
-                let tools = readonly(window, "");
-                let heading = gtk::Label::builder()
-                    .xalign(0.0)
-                    .wrap(true)
-                    .wrap_mode(gtk::pango::WrapMode::WordChar)
-                    .build();
-                heading.add_css_class("heading");
-                let user_heading = gtk::Label::builder().label("You").xalign(0.0).build();
-                user_heading.add_css_class("heading");
-                for widget in [
-                    user_heading.upcast::<gtk::Widget>(),
-                    user.clone().upcast(),
-                    heading.clone().upcast(),
-                    reply.clone().upcast(),
-                    tools.clone().upcast(),
-                ] {
-                    self.0.history.append(&widget);
-                }
-                views.push(TurnView { assistant_heading: heading, reply, tools, user });
+                views.push(TurnView::new(window, &self.0.history, &turn.message));
                 changed = true;
             }
-            let view = &views[index];
+            let view = &mut views[index];
             let models = if turn.reported_models.is_empty() {
                 turn.model.clone()
             } else {
                 turn.reported_models.join(", ")
             };
             view.assistant_heading.set_text(&format!("Assistant · {models}"));
-            changed |= update_text(window, &view.reply, &turn.reply);
+            if view.reply_source != turn.reply {
+                changed |= update_text(window, &view.reply, &turn.reply_markdown());
+                view.reply_source.clone_from(&turn.reply);
+            }
             let mut activity = String::new();
             for tool in &turn.tools {
                 let _ = write!(activity, "**{}**", tool.name);
