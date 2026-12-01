@@ -252,9 +252,10 @@ impl Series {
                     break;
                 }
                 open = open
-                    || Actions { entries: records(space, slot.id, ACTIONS) }
-                        .current(Mode::Keep)
-                        .is_none_or(|event| event.outcome() == Outcome::Open);
+                    || !space.stored_archive(slot.id).unwrap_or(false)
+                        && Actions { entries: records(space, slot.id, ACTIONS) }
+                            .current(Mode::Keep)
+                            .is_none_or(|event| event.outcome() == Outcome::Open);
                 slots.push(slot);
             }
         } else {
@@ -363,6 +364,7 @@ fn insert_occurrence(space: &Space, series: &Series, slot: &Slot) -> Result<bool
             ("series-id", Value::Link(series.id)),
         ],
         &NoteMeta {
+            archived: false,
             created_at: revision.at,
             created_by: Some(revision.author),
             updated_at: revision.at,
@@ -417,8 +419,8 @@ pub(crate) fn project(space: &Space, tree: &mut work::Tree, today: NaiveDate) {
         .map(|&id| {
             (
                 id,
-                tree.date(id, "due-on").map(|date| date.value),
-                tree.date(id, "scheduled-on").map(|date| date.value),
+                tree.occurrence_date(id, "due-on").map(|date| date.value),
+                tree.occurrence_date(id, "scheduled-on").map(|date| date.value),
             )
         })
         .collect();
@@ -427,7 +429,7 @@ pub(crate) fn project(space: &Space, tree: &mut work::Tree, today: NaiveDate) {
         occurrence.due = due;
         occurrence.scheduled = scheduled;
     }
-    tree.current_occurrences = current_occurrences(&tree.occurrences, &series, &slots, today);
+    tree.current_occurrences = current_occurrences(tree, &series, &slots, today);
 }
 
 fn read_occurrences(
@@ -479,7 +481,7 @@ fn read_occurrences(
 }
 
 fn current_occurrences(
-    occurrences: &BTreeMap<Id, Occurrence>,
+    tree: &work::Tree,
     series: &BTreeMap<Id, Series>,
     slots: &BTreeMap<Id, Slot>,
     today: NaiveDate,
@@ -487,7 +489,7 @@ fn current_occurrences(
     let mut best: BTreeMap<Id, &Slot> = BTreeMap::new();
     let today = today.to_string();
     let calendar_priority = |slot: &Slot| {
-        let row = &occurrences[&slot.id];
+        let row = &tree.occurrences[&slot.id];
         (row.scheduled.as_ref().is_some_and(|day| day > &today), slot.day, slot.id)
     };
     for slot in slots.values() {
@@ -498,7 +500,8 @@ fn current_occurrences(
         let current = best.get(&slot.series).copied();
         let preferred = if rule.mode == Mode::Keep {
             slot.cycle.is_none()
-                && occurrences.get(&slot.id).is_some_and(|row| row.outcome == Outcome::Open)
+                && tree.occurrences.get(&slot.id).is_some_and(|row| row.outcome == Outcome::Open)
+                && !tree.items[&slot.id].archived
                 && current.is_none_or(|other| calendar_priority(slot) < calendar_priority(other))
         } else {
             slot.cycle.is_some() && current.is_none_or(|other| slot.cycle > other.cycle)
@@ -509,8 +512,9 @@ fn current_occurrences(
     }
     best.into_iter()
         .filter_map(|(series, slot)| {
-            let row = occurrences.get(&slot.id)?;
-            (row.outcome == Outcome::Open).then_some((series, slot.id))
+            let row = tree.occurrences.get(&slot.id)?;
+            (row.outcome == Outcome::Open && !tree.items[&slot.id].archived)
+                .then_some((series, slot.id))
         })
         .collect()
 }
@@ -658,6 +662,9 @@ impl Space {
             let Ok(note) = self.note_map(id) else { continue };
             let Ok(fields) = child_map(&note, "fields") else { continue };
             changed |= mark_series(&fields)?;
+            if self.stored_archive(id)? {
+                continue;
+            }
             for slot in series.slots(self, today) {
                 if insert_occurrence(self, series, &slot)? {
                     if slot.cycle.is_some() {
@@ -880,6 +887,35 @@ mod tests {
         assert_eq!(tree.current_occurrences[&series], first);
         assert_eq!(tree.occurrences.len(), 2);
         assert!(tree.occurrences[&second].superseded_on.is_none());
+    }
+
+    #[test]
+    fn archived_series_pause_realization_and_keep_occurrences_in_history() {
+        let mut space = Space::create(Id::generate()).unwrap();
+        let series = space.create_work(schema::TASK, "Report", None).unwrap();
+        let first_day = date("2026-11-02");
+        let second_day = date("2026-11-03");
+        space
+            .set_recurrence(series, Some(rule(Mode::Keep, "FREQ=DAILY;COUNT=2")), first_day)
+            .unwrap();
+        let first = work::Tree::read_on(&space, first_day).current_occurrences[&series];
+        space.set_archived(series, true).unwrap();
+        assert!(!space.realize_recurrences(second_day).unwrap());
+        let tree = work::Tree::read_on(&space, second_day);
+        assert!(tree.items[&first].archived);
+        assert!(tree.date(first, "due-on").is_none());
+        assert_eq!(tree.occurrences.len(), 1);
+        assert!(tree.current_occurrences.is_empty());
+
+        space.set_archived(series, false).unwrap();
+        assert!(space.realize_recurrences(second_day).unwrap());
+        let tree = work::Tree::read_on(&space, second_day);
+        assert_eq!(tree.date(first, "due-on").unwrap().value, "2026-11-04");
+        assert_eq!(tree.current_occurrences[&series], first);
+        space.set_archived(first, true).unwrap();
+        let tree = work::Tree::read_on(&space, second_day);
+        assert_ne!(tree.current_occurrences[&series], first);
+        assert_eq!(tree.occurrences[&first].outcome, Outcome::Open);
     }
 
     #[test]

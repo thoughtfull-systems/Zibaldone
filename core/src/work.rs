@@ -40,6 +40,7 @@ fn valid_parent(child: &str, parent: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
+    pub archived: bool,
     pub note: Note,
     pub parent: Option<Id>,
     pub title: String,
@@ -95,7 +96,8 @@ impl Tree {
                 })
                 .flatten();
             let title = space.title(id).map_or_else(|_| "Untitled".into(), |t| t.plain);
-            tree.items.insert(id, Item { note, parent, title });
+            let archived = note.archive_source(space).is_some();
+            tree.items.insert(id, Item { archived, note, parent, title });
         }
         crate::recurrence::project(space, &mut tree, today);
         tree
@@ -187,21 +189,39 @@ impl Tree {
     }
 
     pub fn date(&self, id: Id, field: &str) -> Option<Date> {
+        self.resolve_date(id, field, true)
+    }
+
+    /// Occurrence actions preserve dates for history, even if the note is archived.
+    pub(crate) fn occurrence_date(&self, id: Id, field: &str) -> Option<Date> {
+        self.resolve_date(id, field, !self.items.get(&id)?.archived)
+    }
+
+    fn resolve_date(&self, id: Id, field: &str, honor_archive: bool) -> Option<Date> {
         if matches!(field, "completed-on" | "skipped-on" | "superseded-on") {
             return Some(Date { source: id, value: self.items.get(&id)?.explicit_date(field)? });
         }
+        let scheduling = matches!(field, "due-on" | "scheduled-on");
+        let active_only = honor_archive && scheduling;
+        if active_only && self.items.get(&id)?.archived {
+            return None;
+        }
         for source in std::iter::once(id).chain(self.ancestors(id)) {
+            let item = self.items.get(&source)?;
+            if active_only && item.archived {
+                continue;
+            }
             let value = match (self.occurrences.get(&source), field) {
                 (Some(occurrence), "due-on") => occurrence.due.clone(),
                 (Some(occurrence), "scheduled-on") => occurrence.scheduled.clone(),
-                _ => self.items.get(&source)?.explicit_date(field),
+                _ => item.explicit_date(field),
             };
             if let Some(value) = value {
                 return Some(Date { source, value });
             }
             // An occurrence can close without a date. Preserve that captured absence.
             if source == id
-                && matches!(field, "due-on" | "scheduled-on")
+                && scheduling
                 && self.occurrences.get(&source).is_some_and(|row| row.closed.is_some())
             {
                 return None;

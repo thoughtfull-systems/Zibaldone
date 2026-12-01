@@ -9,7 +9,7 @@ use rusqlite::types::Value;
 use crate::{Error, Id, Result};
 
 use super::query::{Clause, Operator, Query};
-use super::{Hit, ID_FIELD, Index, MATCH_END, MATCH_START, TYPE_FIELD, fts_query};
+use super::{ARCHIVED_FIELD, Hit, ID_FIELD, Index, MATCH_END, MATCH_START, TYPE_FIELD, fts_query};
 
 /// How to order search results. Field-only searches use last modified by default.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -70,6 +70,10 @@ struct RankedHit {
 
 impl RankedHit {
     fn compare(&self, other: &Self, sort: Sort) -> Ordering {
+        let archive_order = self.hit.archived.cmp(&other.hit.archived);
+        if archive_order != Ordering::Equal {
+            return archive_order;
+        }
         let modified = || Reverse(self.modified).cmp(&Reverse(other.modified));
         match sort {
             Sort::Relevance => self.score.total_cmp(&other.score).then_with(modified),
@@ -117,6 +121,7 @@ pub fn search_indexes<'a>(
 #[derive(Default)]
 struct Statement {
     args: Vec<Value>,
+    include_archived: bool,
     matches: Vec<TextMatch>,
     sql: String,
 }
@@ -225,6 +230,15 @@ impl Statement {
         positive: bool,
     ) -> Result<String> {
         match clause.field {
+            ARCHIVED_FIELD => {
+                self.include_archived = true;
+                return Ok(match clause.archive_value()? {
+                    Some(true) => "n.archived",
+                    Some(false) => "NOT n.archived",
+                    None => "1",
+                }
+                .into());
+            }
             ID_FIELD => {
                 let id = self.bind(clause.note_id()?.to_string().into());
                 return Ok(format!("n.id = {id}"));
@@ -303,7 +317,7 @@ impl Statement {
             "SELECT n.id, n.title, n.updated, {score} AS score, \
             (SELECT text FROM filters WHERE note = n.id AND field = 'due-on' LIMIT 1) AS due, \
             (SELECT text FROM filters WHERE note = n.id AND field = 'recurrence-on' LIMIT 1)
-                AS recurrence, n.type{excerpts} FROM notes n"
+                AS recurrence, n.type, n.archived{excerpts} FROM notes n"
         )
         .unwrap();
         for (n, m) in self.matches.iter().enumerate() {
@@ -312,7 +326,9 @@ impl Statement {
         }
         let order = sort.sql();
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        write!(sql, " WHERE {predicate} ORDER BY {order} LIMIT {limit}").unwrap();
+        let active = if self.include_archived { "" } else { "NOT n.archived AND " };
+        write!(sql, " WHERE {active}({predicate}) ORDER BY n.archived, {order} LIMIT {limit}")
+            .unwrap();
     }
 
     fn run(&self, index: &Index) -> Result<Vec<RankedHit>> {
@@ -320,7 +336,7 @@ impl Statement {
         let count = self.matches.iter().filter(|m| m.scored).count();
         let rows = statement.query_map(params_from_iter(&self.args), |row| {
             let highlighted = (0..count)
-                .map(|index| row.get::<_, Option<String>>(index + 7))
+                .map(|index| row.get::<_, Option<String>>(index + 8))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((
                 row.get::<_, String>(0)?,
@@ -330,16 +346,18 @@ impl Statement {
                 row.get(4)?,
                 row.get(5)?,
                 row.get(6)?,
+                row.get(7)?,
                 highlighted,
             ))
         })?;
         let mut hits = Vec::new();
         for row in rows {
-            let (id, title, modified, score, due, recurrence, type_name, highlighted) = row?;
+            let (id, title, modified, score, due, recurrence, type_name, archived, highlighted) =
+                row?;
             let snippets = super::snippets::collect(highlighted.into_iter().flatten());
             let snippet = snippets.first().cloned().unwrap_or_default();
             hits.push(RankedHit {
-                hit: Hit { id: Id::parse(&id)?, title, type_name, snippets, snippet },
+                hit: Hit { archived, id: Id::parse(&id)?, title, type_name, snippets, snippet },
                 due,
                 modified,
                 recurrence,

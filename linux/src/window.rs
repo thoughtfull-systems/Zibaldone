@@ -12,6 +12,7 @@ use gtk::{gdk, gio, glib, graphene};
 use zib_core::body;
 use zib_core::clipboard::Fragment;
 use zib_core::editing::{Drawing, LinkTarget};
+use zib_core::editor::display::LinkTitle;
 use zib_core::render::Kind;
 use zib_core::schema::{self, Value};
 use zib_core::search::{Hit, MATCH_END, MATCH_START, Sort};
@@ -83,8 +84,11 @@ pub struct Inner {
     opening: Cell<u64>,
     /// Counts title lookups, so an older result cannot overwrite a newer title.
     label_generation: Cell<u64>,
+    /// Counts metadata lookups, including those that read the note's archive state.
+    metadata_generation: Cell<u64>,
     /// Counts drawing refreshes so typing waits for a short pause before rendering.
     drawing_generation: Cell<u64>,
+    archive: gtk::Button,
     title: adw::WindowTitle,
     stack: gtk::Stack,
     note_metadata: gtk::MenuButton,
@@ -130,11 +134,12 @@ pub struct Inner {
 
 /// The note open in the editor.
 struct Editor {
+    archive_source: Option<Id>,
     space: Id,
     note: Id,
     type_name: String,
     fields: Vec<(String, Value)>,
-    titles: HashMap<Id, String>,
+    titles: HashMap<Id, LinkTitle>,
     cursors: Option<tokio::sync::broadcast::Sender<(Id, Vec<Selection>)>>,
 }
 
@@ -261,6 +266,8 @@ impl Window {
         forward_button.set_tooltip_text(Some("Forward"));
         let delete = gtk::Button::from_icon_name("user-trash-symbolic");
         delete.set_tooltip_text(Some("Delete the note"));
+        let archive = gtk::Button::with_label("Archive");
+        archive.set_visible(false);
         let status = gtk::MenuButton::builder()
             .icon_name("emblem-synchronizing-symbolic")
             .popover(&crate::status::popover(state.clone()))
@@ -275,6 +282,7 @@ impl Window {
         content_header.pack_start(&note_metadata);
         content_header.pack_end(&status);
         content_header.pack_end(&delete);
+        content_header.pack_end(&archive);
         let print_menu = gio::Menu::new();
         print_menu.append(Some("Print with linked notes…"), Some("win.print-linked"));
         let print = adw::SplitButton::builder()
@@ -392,7 +400,9 @@ impl Window {
             generation: Cell::new(0),
             opening: Cell::new(0),
             label_generation: Cell::new(0),
+            metadata_generation: Cell::new(0),
             drawing_generation: Cell::new(0),
+            archive,
             title,
             stack,
             note_metadata,
@@ -606,6 +616,14 @@ impl Window {
         add_file.connect_clicked(move |_| w.pick_files());
         let w = self.clone();
         delete.connect_clicked(move |_| w.delete_note());
+        let w = self.clone();
+        self.inner().archive.connect_clicked(move |button| {
+            if let Some(editor) = w.inner().editor.borrow().as_ref() {
+                button.set_sensitive(false);
+                let target = editor.archive_source.unwrap_or(editor.note);
+                w.set_note_archived_at(editor.space, target, editor.archive_source.is_none());
+            }
+        });
         let w = self.clone();
         self.inner().open_file.connect_clicked(move |_| w.open_file());
         let w = self.clone();
@@ -896,6 +914,23 @@ impl Window {
         self.delete_note_at(space, note);
     }
 
+    fn set_note_archived_at(&self, space: Id, note: Id, archived: bool) {
+        let w = self.clone();
+        let state = self.inner().state.clone();
+        glib::spawn_future_local(async move {
+            if let Err(error) =
+                core(async move { state.set_note_archived(space, note, archived).await }).await
+            {
+                let action = if archived { "archive" } else { "restore" };
+                w.toast(&format!("Couldn't {action} the note: {error}"));
+                w.inner().archive.set_sensitive(true);
+            }
+            w.reload_notes();
+            w.refresh_note_metadata();
+            w.refresh_work();
+        });
+    }
+
     fn delete_note_at(&self, space: Id, note: Id) {
         let w = self.clone();
         let state = self.inner().state.clone();
@@ -974,19 +1009,21 @@ impl Window {
             let loaded = core({
                 let state = state.clone();
                 async move {
-                    let (loaded, fields) = state.note_with_fields(space, note).await?;
+                    let (loaded, fields, archive_source) =
+                        state.note_with_fields(space, note).await?;
                     let body = state.open_body(space, note).await?;
-                    let targets: Vec<Id> = body::link_targets(&loaded.body).into_iter().collect();
-                    let titles = state.titles(&targets).await;
+                    let targets: Vec<Id> =
+                        body::editor_link_targets(&loaded.body).into_iter().collect();
+                    let titles = state.link_titles(&targets).await;
                     let media = media::Source::for_note(&state, space, &loaded).await;
-                    Ok::<_, zib_core::Error>((loaded, body, titles, fields, media))
+                    Ok::<_, zib_core::Error>((loaded, body, titles, fields, archive_source, media))
                 }
             })
             .await;
             if w.inner().widget.session() != session {
                 return;
             }
-            let (loaded, body, titles, fields, media) = match loaded {
+            let (loaded, body, titles, fields, archive_source, media) = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     w.toast(&format!("Couldn't open the note: {error}"));
@@ -994,6 +1031,7 @@ impl Window {
                 }
             };
             *w.inner().editor.borrow_mut() = Some(Editor {
+                archive_source,
                 space,
                 note,
                 type_name: loaded.type_name.clone(),
@@ -1005,6 +1043,7 @@ impl Window {
             let widget = &w.inner().widget;
             widget.set_editor(Some(zib_core::editor::Editor::new(body)));
             widget.set_titles(titles);
+            w.show_archive_state(archive_source);
             w.show_note_metadata(fields);
             w.refresh_images(false);
             w.inner().open_file.set_visible(matches!(
@@ -1060,21 +1099,44 @@ impl Window {
             return;
         };
         let session = self.inner().widget.session();
+        let generation = self.inner().metadata_generation.get().wrapping_add(1);
+        self.inner().metadata_generation.set(generation);
         let w = self.clone();
         let state = self.inner().state.clone();
         glib::spawn_future_local(async move {
-            if let Ok((fields, media)) = core(async move {
-                let (loaded, fields) = state.note_with_fields(space, note).await?;
+            if let Ok((fields, archive_source, media)) = core(async move {
+                let (loaded, fields, archive_source) = state.note_with_fields(space, note).await?;
                 let media = media::Source::for_note(&state, space, &loaded).await;
-                Ok::<_, zib_core::Error>((fields, media))
+                Ok::<_, zib_core::Error>((fields, archive_source, media))
             })
             .await
                 && w.inner().widget.session() == session
+                && w.inner().metadata_generation.get() == generation
             {
+                w.show_archive_state(archive_source);
                 w.show_note_metadata(fields);
                 w.set_media_source(media);
             }
         });
+    }
+
+    fn show_archive_state(&self, source: Option<Id>) {
+        let inner = self.inner();
+        let Some(note) = inner.editor.borrow_mut().as_mut().map(|editor| {
+            editor.archive_source = source;
+            editor.note
+        }) else {
+            return;
+        };
+        let (label, tooltip) = match source {
+            None => ("Archive", "Archive the note"),
+            Some(id) if id == note => ("Restore", "Restore the archived note"),
+            Some(_) => ("Restore series", "Restore the archived recurring series"),
+        };
+        inner.archive.set_label(label);
+        inner.archive.set_tooltip_text(Some(tooltip));
+        inner.archive.set_visible(true);
+        inner.archive.set_sensitive(true);
     }
 
     fn show_note_metadata(&self, fields: Vec<(String, Value)>) {
@@ -1168,10 +1230,10 @@ impl Window {
         let Some(editor) = editor.as_ref() else { return };
         let text = self.inner().widget.text().unwrap_or_default();
         let title = body::title(&text, &mut |id| {
-            editor
-                .titles
-                .get(&id)
-                .map(|t| body::Title { plain: body::plain_text(t), markdown: t.clone() })
+            editor.titles.get(&id).map(|t| body::Title {
+                plain: body::plain_text(&t.markdown),
+                markdown: t.markdown.clone(),
+            })
         });
         let shown = if title.is_empty() { "Untitled".to_owned() } else { title.plain };
         self.inner().title.set_title(&shown);
@@ -1212,8 +1274,8 @@ impl Window {
         let state = self.inner().state.clone();
         let w = self.clone();
         glib::spawn_future_local(async move {
-            let targets: Vec<Id> = body::link_targets(&text).into_iter().collect();
-            let titles = core(async move { state.titles(&targets).await }).await;
+            let targets: Vec<Id> = body::editor_link_targets(&text).into_iter().collect();
+            let titles = core(async move { state.link_titles(&targets).await }).await;
             if w.inner().label_generation.get() == generation
                 && w.inner().editor.borrow().as_ref().map(|e| (e.space, e.note)) == open
                 && widget.text().as_deref() == Some(&text)
@@ -1332,6 +1394,7 @@ impl Window {
         self.inner().drawing_generation.set(self.inner().drawing_generation.get().wrapping_add(1));
         self.report_body_edited();
         self.inner().widget.set_editor(None);
+        self.inner().archive.set_visible(false);
         if let Some(editor) = self.inner().editor.borrow_mut().take() {
             let state = self.inner().state.clone();
             let (space, note) = (editor.space, editor.note);
@@ -1892,18 +1955,13 @@ impl Window {
             .filter(|_| !query.trim().is_empty())
             .map(|space| LinkPick::Create { space, title: query.trim().to_owned() });
         let found = core(async move {
+            let limit = 20 + usize::from(open.is_some());
             let hits = if query.trim().is_empty() {
-                let mut all = Vec::new();
-                for space in shown {
-                    let notes = state.notes(space).await.unwrap_or_default();
-                    all.extend(notes.into_iter().map(|n| (space, n)));
-                }
-                all.sort_by_key(|(_, note)| std::cmp::Reverse(note.updated));
-                all.into_iter().take(20).map(|(space, note)| (space, note.into())).collect()
+                state.search_titles(&shown, "", limit).unwrap_or_default()
             } else {
-                state.search(&query, 20)
+                state.search(&query, limit)
             };
-            let hits = hits.into_iter().filter(|(_, hit)| Some(hit.id) != open).collect();
+            let hits = hits.into_iter().filter(|(_, hit)| Some(hit.id) != open).take(20).collect();
             picker_notes(&state, hits).await
         })
         .await;
@@ -2114,8 +2172,8 @@ impl Window {
         let session = widget.session();
         let (labels, label_state) = (widget.clone(), state.clone());
         glib::spawn_future_local(async move {
-            let targets: Vec<Id> = body::link_targets(&text).into_iter().collect();
-            let titles = core(async move { label_state.titles(&targets).await }).await;
+            let targets: Vec<Id> = body::editor_link_targets(&text).into_iter().collect();
+            let titles = core(async move { label_state.link_titles(&targets).await }).await;
             if labels.session() == session && labels.text().as_deref() == Some(&text) {
                 labels.set_titles(titles);
             }
@@ -2293,6 +2351,9 @@ impl PickerNote {
     fn row(&self, names: &HashMap<Id, String>) -> adw::ActionRow {
         let title = if self.hit.title.trim().is_empty() { "Untitled" } else { &self.hit.title };
         let row = picker_row(title, self.space, names);
+        if self.hit.archived {
+            row.add_css_class("zib-archived");
+        }
         row.add_suffix(&results::type_pill(&self.hit.type_name));
         if self.recurring {
             row.add_suffix(&tasks::recurrence_indicator());
@@ -2351,7 +2412,8 @@ async fn table_refs(state: Arc<State>, table: &zib_core::body::ListTable) -> tab
     let targets = tables::link_targets(table);
     let drawings = tables::drawings(table);
     core(async move {
-        let mut refs = tables::Refs { titles: state.titles(&targets).await, ..Default::default() };
+        let mut refs =
+            tables::Refs { titles: state.link_titles(&targets).await, ..Default::default() };
         for (kind, source) in drawings {
             let key = tables::drawing_key(kind, &source);
             if let Ok(image) = state.render(kind, source).await {

@@ -67,6 +67,10 @@ impl Span {
 /// A heading without text, such as `##` while it's being typed, stays plain text until text
 /// follows its space, and setext headings stay paragraphs, as the dialect has none.
 pub fn spans(body: &str) -> Vec<Span> {
+    spans_with_archived_links(body, &|_| false)
+}
+
+pub(crate) fn spans_with_archived_links(body: &str, archived: &dyn Fn(Id) -> bool) -> Vec<Span> {
     struct Frame {
         /// Bytes covered by the element's children: its content, without its syntax.
         inner: Option<Range<usize>>,
@@ -101,7 +105,12 @@ pub fn spans(body: &str) -> Vec<Span> {
                     Tag::CodeBlock(_) => Some(Style::CodeBlock),
                     Tag::Emphasis => Some(Style::Emphasis),
                     Tag::Heading { level, .. } => Some(Style::Heading(level as u8)),
-                    Tag::Link { .. } => Some(Style::Link),
+                    Tag::Link { dest_url, .. } => {
+                        if body::note_uri_target(&dest_url).is_some_and(archived) {
+                            spans.push(span(body, range.clone(), Style::Emphasis, Vec::new()));
+                        }
+                        Some(Style::Link)
+                    }
                     Tag::Strikethrough => Some(Style::Strikethrough),
                     Tag::Strong => Some(Style::Strong),
                     Tag::Table(_) => Some(Style::Table),
@@ -148,7 +157,12 @@ pub fn spans(body: &str) -> Vec<Span> {
     marks(body, &mut spans);
     spans.extend(list_markers(body));
     spans.extend(list_prefixes(body));
-    spans.extend(links.iter().map(|link| wikilink(body, link)));
+    for link in &links {
+        spans.push(wikilink(body, link));
+        if archived(link.target) {
+            spans.push(span(body, link.range.clone(), Style::Emphasis, Vec::new()));
+        }
+    }
     for (range, _) in bare_links(body) {
         spans.push(span(body, range, Style::Link, Vec::new()));
     }

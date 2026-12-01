@@ -193,6 +193,9 @@ The editor updates the displayed title when the target changes. This changes nei
 the undo history. It fills in no labels and strips none when it saves. A label the owner writes
 stays explicit, even when it equals the target's current title or a title the editor showed before.
 
+The note editor uses its standard typography in archived notes. It italicizes links to archived
+notes and keeps their usual link color.
+
 When the owner picks a target, the editor stores a wikilink with its canonical identifier and no
 label. If the owner wraps selected text in `[[` and `]]` first, the editor stores that text as the
 label, with each line break replaced by a space and each backslash, `]`, and `|` escaped.

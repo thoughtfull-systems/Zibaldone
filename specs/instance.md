@@ -176,6 +176,12 @@ Use `zib search --sort ORDER --limit N QUERY` to set the sort and maximum number
 options can precede the query in any order. Quote the query to protect shell operators and retain
 double quotes around values with spaces, as in `zib search '@authors="Jane Doe"'`.
 
+## Archive conditions
+
+The desktop's [archive conditions](saved-searches.md#archived-notes) also apply to `search` and
+`search-space`. Both requests exclude archived notes by default. Use
+`zib search '@archived=any AND QUERY'` to include them.
+
 ## Platforms
 
 - **Linux.** This specification applies to the Linux app and the `zib` command, on sway with a

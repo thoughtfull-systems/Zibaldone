@@ -86,6 +86,13 @@ The `pdf` type also defines `file`, `text`, `thumbnail`, and the source fields `
 `captured-at`, `published-on`, and `url`. The [built-in types][types] specification defines their
 kinds and meanings.
 
+## Archive metadata
+
+`archived` is a boolean in the note's `meta` map, as the
+[space document specification](space-document.md#note-archive-state) defines. Search and field-name
+completion expose it for every note type under the rules in the
+[saved search specification](saved-searches.md#archived-notes).
+
 [decision]: ../decisions/ZIB0026-name-date-and-timestamp-fields.md
 [recurrence]: recurring-tasks.md
 [types]: built-in-types.md

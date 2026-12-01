@@ -40,6 +40,9 @@ pub(super) struct SearchSidebar {
 
 impl SearchSidebar {
     pub fn new(search: &gtk::TextView, sort: &gtk::MenuButton) -> Self {
+        search.set_tooltip_text(Some(
+            "Use @archived=any to include archived notes or @archived=true to find them.",
+        ));
         let literal =
             gtk::TextTag::builder().name("literal-search-query").insert_hyphens(false).build();
         search.buffer().tag_table().add(&literal);

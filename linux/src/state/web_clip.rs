@@ -199,7 +199,7 @@ mod tests {
         let state = State::for_test(dirs).await.unwrap();
         assert_eq!(state.import_web_clip(clip.clone(), images.clone()).await.unwrap(), result);
         assert_eq!(state.notes(space).await.unwrap().len(), 2);
-        let (article, fields) = state.note_with_fields(space, note).await.unwrap();
+        let (article, fields, _) = state.note_with_fields(space, note).await.unwrap();
         assert_eq!(article.type_name, schema::ARTICLE);
         assert_eq!(article.body.lines().next(), Some(format!("# {}", clip.title).as_str()));
         assert_eq!(body::title(&article.body, &mut |_| None).plain, clip.title);
@@ -211,7 +211,7 @@ mod tests {
         let title_matches = state.search("Moss", 20);
         assert_eq!(title_matches.len(), 1);
         assert_eq!(title_matches[0].1.id, note);
-        let (image, _) = state.note_with_fields(space, picture).await.unwrap();
+        let (image, _, _) = state.note_with_fields(space, picture).await.unwrap();
         assert_eq!(body::title(&image.body, &mut |_| None).plain, "Image 1");
         let (hash, media) = state.note_file(space, picture, "image").await.unwrap().unwrap();
         assert_eq!(media, "image/png");
@@ -247,7 +247,7 @@ mod tests {
 
         let state = State::for_test(dirs).await.unwrap();
         assert_eq!(state.import_web_clip(clip.clone(), Vec::new()).await.unwrap(), imported);
-        let (video, fields) = state.note_with_fields(space, note).await.unwrap();
+        let (video, fields, _) = state.note_with_fields(space, note).await.unwrap();
         assert_eq!(video.type_name, schema::VIDEO);
         assert!(video.body.contains("**0:00** · The forest canopy."));
         assert!(fields.contains(&("url".into(), Value::Text(clip.url.clone()))));
@@ -293,7 +293,7 @@ mod tests {
         drop(state);
         let state = State::for_test(dirs).await.unwrap();
         assert_eq!(state.import_web_pdf(pdf.clone()).await.unwrap(), imported);
-        let (file, fields) = state.note_with_fields(space, note).await.unwrap();
+        let (file, fields, _) = state.note_with_fields(space, note).await.unwrap();
         assert_eq!(file.type_name, schema::PDF);
         assert_eq!(file.body, "Saved PDF.pdf\n\n");
         assert!(
@@ -329,7 +329,7 @@ mod tests {
             ..pdf
         };
         state.import_web_pdf(pdf.clone()).await.unwrap();
-        let (_, fields) = state.note_with_fields(space, pdf.note).await.unwrap();
+        let (_, fields, _) = state.note_with_fields(space, pdf.note).await.unwrap();
         assert!(!fields.iter().any(|(key, _)| matches!(key.as_str(), "authors" | "published-on")));
         assert!(fields.contains(&("url".into(), Value::Text(pdf.url))));
         assert!(

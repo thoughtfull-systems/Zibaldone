@@ -764,6 +764,26 @@ pub fn link_targets(body: &str) -> BTreeSet<Id> {
     wikilinks(body).into_iter().map(|link| link.target).collect()
 }
 
+/// The target of a `zib:note/` URI, with any fragment left out.
+pub fn note_uri_target(uri: &str) -> Option<Id> {
+    let prefix = "zib:note/";
+    if !uri.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &uri[prefix.len()..];
+    Id::parse(rest.split_once('#').map_or(rest, |(id, _)| id)).ok()
+}
+
+/// Targets whose titles or archive states the editor needs, including Markdown links.
+pub fn editor_link_targets(body: &str) -> BTreeSet<Id> {
+    let mut targets = link_targets(body);
+    targets.extend(Parser::new_ext(body, options()).filter_map(|event| match event {
+        Event::Start(Tag::Link { dest_url, .. }) => note_uri_target(&dest_url),
+        _ => None,
+    }));
+    targets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

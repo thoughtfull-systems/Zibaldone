@@ -292,5 +292,16 @@ child maps.
 The optional mergeable `recurrence-body-seeds` map on an occurrence records digests of its starting
 body. See the [recurring tasks specification](recurring-tasks.md#identity-and-body).
 
+## Note archive state
+
+The optional `archived` key in a note's `meta` map holds a boolean. True archives the note. False,
+an absent key, or any other value means the note is active. A new note omits the key. An archive
+write sets true. A restore write sets false. Both writes use the same map register, so Loro resolves
+concurrent changes with its usual map ordering. A write that changes archive state updates the
+note's modification metadata under the existing edit throttling rules.
+
+The note keeps its identifier, body, fields, and settings. Readers resolve links to archived notes
+as usual. Moving an archived note between spaces carries its archive state.
+
 [blake3]: https://github.com/BLAKE3-team/BLAKE3
 [late-occurrences]: recurring-tasks.md#late-arrivals-for-a-deleted-series

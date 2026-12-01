@@ -22,6 +22,7 @@ Usage:
   zib create-space NAME   Create a space
   zib search [--json] [--limit N] [--sort ORDER] [--space SPACE] QUERY
                           Use the desktop query syntax across all spaces or one space
+                          Use @archived=any to include archived notes
                           Sort by due, modified, recurrence, relevance, or title
                           Try zib search --sort due '@type=task AND @due-on<=today+1w'
   zib get NOTE...         Read note bodies as a JSON array

@@ -25,12 +25,20 @@ pub const MATCH_START: char = '\u{2}';
 /// Marks the end of a match in a snippet.
 pub const MATCH_END: char = '\u{3}';
 
+const ARCHIVED_FIELD: &str = "archived";
 const ID_FIELD: &str = "id";
 const TYPE_FIELD: &str = "type";
 
 /// Searchable field names and built-in metadata names for the supplied spaces.
 pub fn field_names<'a>(indexes: impl IntoIterator<Item = &'a Index>) -> Vec<String> {
-    let mut names = BTreeSet::from(["created-at", ID_FIELD, "project", TYPE_FIELD, "updated-at"]);
+    let mut names = BTreeSet::from([
+        ARCHIVED_FIELD,
+        "created-at",
+        ID_FIELD,
+        "project",
+        TYPE_FIELD,
+        "updated-at",
+    ]);
     for index in indexes {
         for ty in &index.types {
             names.extend(ty.fields.iter().filter_map(|(name, def)| {
@@ -46,7 +54,8 @@ const SCHEMA: &str = "
         id TEXT PRIMARY KEY,
         type TEXT NOT NULL,
         title TEXT NOT NULL,
-        updated INTEGER NOT NULL
+        updated INTEGER NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0
     );
     CREATE VIRTUAL TABLE IF NOT EXISTS text USING fts5(
         id UNINDEXED, title, body, fields, tokenize = 'unicode61 remove_diacritics 2'
@@ -76,6 +85,7 @@ const INSERT_FILTER: &str =
 /// One result of a search.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hit {
+    pub archived: bool,
     pub id: Id,
     /// The note's title as plain text.
     pub title: String,
@@ -105,11 +115,12 @@ pub fn search_titles<'a>(
         return Ok(Vec::new());
     }
     let sql = if words.is_some() {
-        "SELECT n.id, n.title, n.updated, n.title = ?2 COLLATE NOCASE AS exact, n.type \
+        "SELECT n.id, n.title, n.updated, n.title = ?2 COLLATE NOCASE AS exact, n.type, n.archived \
             FROM text JOIN notes n ON n.id = text.id WHERE text MATCH ?1 \
-            ORDER BY exact DESC, n.updated DESC, n.id LIMIT ?3"
+            ORDER BY n.archived, exact DESC, n.updated DESC, n.id LIMIT ?3"
     } else {
-        "SELECT id, title, updated, 0, type FROM notes ORDER BY updated DESC, id LIMIT ?1"
+        "SELECT id, title, updated, 0, type, archived FROM notes \
+            ORDER BY archived, updated DESC, id LIMIT ?1"
     };
     let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let mut hits = Vec::new();
@@ -126,15 +137,26 @@ pub fn search_titles<'a>(
             let updated: i64 = row.get(2)?;
             let exact: bool = row.get(3)?;
             let type_name: String = row.get(4)?;
-            hits.push((Reverse(exact), Reverse(updated), note, space, title, type_name));
+            let archived: bool = row.get(5)?;
+            hits.push((archived, Reverse(exact), Reverse(updated), note, space, title, type_name));
         }
     }
     hits.sort_unstable();
     hits.truncate(limit);
     Ok(hits
         .into_iter()
-        .map(|(_, _, id, space, title, type_name)| {
-            (space, Hit { id, title, type_name, snippets: Vec::new(), snippet: String::new() })
+        .map(|(archived, _, _, id, space, title, type_name)| {
+            (
+                space,
+                Hit {
+                    archived,
+                    id,
+                    title,
+                    type_name,
+                    snippets: Vec::new(),
+                    snippet: String::new(),
+                },
+            )
         })
         .collect())
 }
@@ -155,6 +177,13 @@ impl Index {
 
     fn with(db: Connection) -> Result<Self> {
         db.execute_batch(SCHEMA)?;
+        if !db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('notes') WHERE name = 'archived')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            db.execute("ALTER TABLE notes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self { db, types: Vec::new() })
     }
 
@@ -191,20 +220,25 @@ impl Index {
         id: Id,
         file_text: &dyn Fn(FileHash) -> Option<String>,
     ) -> Result<()> {
-        let previous: Option<String> = self
+        let previous: Option<(String, bool)> = self
             .db
-            .query_row("SELECT type FROM notes WHERE id = ?1", [id.to_string()], |row| row.get(0))
+            .query_row("SELECT type, archived FROM notes WHERE id = ?1", [id.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        let current = space.note(id).ok().map(|note| note.type_name);
-        if !previous.as_deref().is_some_and(crate::work::is_work)
-            && !current.as_deref().is_some_and(crate::work::is_work)
+        let current = space.note(id).ok().map(|note| {
+            let archived = note.archive_source(space).is_some();
+            (note.type_name, archived)
+        });
+        if !previous.as_ref().is_some_and(|(kind, _)| crate::work::is_work(kind))
+            && !current.as_ref().is_some_and(|(kind, _)| crate::work::is_work(kind))
         {
             return self.update_note_rows(space, id, file_text, &crate::work::Tree::default());
         }
         let tree = crate::work::Tree::read(space);
         let before = self.work_signature(id)?;
         self.update_note_rows(space, id, file_text, &tree)?;
-        if previous.is_some() && current.is_some() && before == self.work_signature(id)? {
+        if previous.is_some() && previous == current && before == self.work_signature(id)? {
             return Ok(());
         }
         // Include indexed work items: deleted descendants no longer appear in the current tree.
@@ -257,12 +291,14 @@ impl Index {
         tx.execute("DELETE FROM field_text_rows WHERE note = ?1", [&key])?;
         tx.execute("DELETE FROM links WHERE source = ?1", [&key])?;
         if let Ok(note) = space.note(id) {
+            let archived = note.archive_source(space).is_some();
             let title = space.title(id)?.plain;
             let mut texts = vec![note.type_name.clone()];
             if let Some(ty) = schema::read_type(space.doc(), &note.type_name) {
                 for (name, def) in &ty.fields {
                     if def.search == SearchMode::None
                         || matches!(name.as_str(), "created-at" | "updated-at")
+                        || archived && matches!(name.as_str(), "due-on" | "scheduled-on")
                     {
                         continue;
                     }
@@ -306,8 +342,9 @@ impl Index {
                 )?;
             }
             tx.execute(
-                "INSERT INTO notes (id, type, title, updated) VALUES (?1, ?2, ?3, ?4)",
-                params![key, note.type_name, title, note.meta.updated_at],
+                "INSERT INTO notes (id, type, title, updated, archived) \
+                VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key, note.type_name, title, note.meta.updated_at, archived],
             )?;
             tx.execute(
                 "INSERT INTO text (id, title, body, fields) VALUES (?1, ?2, ?3, ?4)",
@@ -326,11 +363,24 @@ impl Index {
 
     /// Notes that match every word of `query`, each as a prefix, best matches first.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
-        let Some(query) = fts_query(query) else { return Ok(Vec::new()) };
+        self.search_words(query, limit, false)
+    }
+
+    /// Finds word prefixes for the link picker, with archived notes after active matches.
+    pub fn search_including_archived(&self, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.search_words(query, limit, true)
+    }
+
+    fn search_words(&self, query: &str, limit: usize, include_archived: bool) -> Result<Vec<Hit>> {
+        let Some(query) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
         let excerpt = snippets::highlight("text", &[1, 2, 3], "?2", "?3");
         let sql = format!(
-            "SELECT id, title, {excerpt}, (SELECT type FROM notes WHERE notes.id = text.id) \
-              FROM text WHERE text MATCH ?1 ORDER BY bm25(text, 0.0, 10.0, 1.0, 1.0) LIMIT ?4"
+            "SELECT n.id, n.title, {excerpt}, n.type, n.archived \
+              FROM text JOIN notes n ON n.id = text.id \
+              WHERE text MATCH ?1 AND (?5 OR NOT n.archived) \
+              ORDER BY n.archived, bm25(text, 0.0, 10.0, 1.0, 1.0) LIMIT ?4"
         );
         let mut statement = self.db.prepare(&sql)?;
         let hits = statement
@@ -339,7 +389,8 @@ impl Index {
                     query,
                     MATCH_START.to_string(),
                     MATCH_END.to_string(),
-                    i64::try_from(limit).unwrap_or(i64::MAX)
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                    include_archived
                 ],
                 |row| {
                     Ok((
@@ -347,14 +398,22 @@ impl Index {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )?
             .filter_map(|row| {
-                let (id, title, highlighted, type_name) = row.ok()?;
+                let (id, title, highlighted, type_name, archived) = row.ok()?;
                 let snippets = snippets::collect([highlighted]);
                 let snippet = snippets.first().cloned().unwrap_or_default();
-                Some(Hit { id: Id::parse(&id).ok()?, title, type_name, snippets, snippet })
+                Some(Hit {
+                    archived,
+                    id: Id::parse(&id).ok()?,
+                    title,
+                    type_name,
+                    snippets,
+                    snippet,
+                })
             })
             .collect();
         Ok(hits)
@@ -453,6 +512,81 @@ fn fts_query(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_notes_sort_after_active_matches_across_spaces_before_the_limit() {
+        let machine = Id::generate();
+        let mut first = Space::create(machine).unwrap();
+        let mut second = Space::create(machine).unwrap();
+        let archived = first.create_note(schema::NOTE, "Garden\n\nOld plans").unwrap();
+        let active = second.create_note(schema::NOTE, "Garden notes\n\nNew plans").unwrap();
+        let local = first.create_note(schema::NOTE, "Notes\n\nGarden plans").unwrap();
+        first.set_archived(archived, true).unwrap();
+        let mut first_index = Index::in_memory().unwrap();
+        let mut second_index = Index::in_memory().unwrap();
+        first_index.rebuild(&first, &|_| None).unwrap();
+        second_index.rebuild(&second, &|_| None).unwrap();
+        let indexes = [(first.id().unwrap(), &first_index), (second.id().unwrap(), &second_index)];
+
+        assert_eq!(search_titles(indexes, "Garden", 1).unwrap()[0].1.id, active);
+        assert!(!search_titles(indexes, "", 2).unwrap().iter().any(|(_, hit)| hit.archived));
+        assert_eq!(first_index.search("garden", 5).unwrap()[0].id, local);
+        let link_matches = first_index.search_including_archived("garden", 5).unwrap();
+        assert_eq!(link_matches.iter().map(|hit| hit.id).collect::<Vec<_>>(), [local, archived]);
+
+        for sort in [Sort::Due, Sort::Modified, Sort::Recurrence, Sort::Relevance, Sort::Title] {
+            let hits = search_indexes(indexes, "garden AND @archived=any", sort, 3).unwrap();
+            assert!(!hits[0].1.archived && !hits[1].1.archived);
+            assert_eq!(hits[2].1.id, archived);
+        }
+        let hits = search_indexes(indexes, "garden AND @archived=true", Sort::Title, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1.id, archived);
+        assert!(hits[0].1.snippet.contains(MATCH_START));
+        assert_eq!(search_indexes(indexes, "@archived=false", Sort::Title, 10).unwrap().len(), 2);
+        assert!(search_indexes(indexes, "@archived=maybe", Sort::Title, 10).is_err());
+    }
+
+    #[test]
+    fn archives_hide_work_and_its_dates_until_restored() {
+        use crate::work::{ALL_TASKS_QUERY, WORK_QUERY};
+
+        let mut space = Space::create(Id::generate()).unwrap();
+        let project = space.create_work(schema::PROJECT, "Garden", None).unwrap();
+        let task = space.create_work(schema::TASK, "Plant", Some(project)).unwrap();
+        space.set_field(project, "scheduled-on", &Value::Date("2000-01-01".into())).unwrap();
+        space.set_field(project, "due-on", &Value::Date("2000-01-01".into())).unwrap();
+        let mut index = Index::in_memory().unwrap();
+        index.rebuild(&space, &|_| None).unwrap();
+        let id = space.id().unwrap();
+        let search = |index: &Index, query: &str| {
+            search_indexes([(id, index)], query, Sort::Due, 10)
+                .unwrap()
+                .into_iter()
+                .map(|(_, hit)| hit.id)
+                .collect::<Vec<_>>()
+        };
+
+        space.set_archived(project, true).unwrap();
+        index.update_note(&space, project, &|_| None).unwrap();
+        assert_eq!(search(&index, WORK_QUERY), [task]);
+        assert_eq!(search(&index, "@archived=any AND @due-on?"), Vec::<Id>::new());
+        assert_eq!(search(&index, "@archived=any AND @scheduled-on?"), Vec::<Id>::new());
+
+        space.set_archived(task, true).unwrap();
+        index.update_note(&space, task, &|_| None).unwrap();
+        assert_eq!(search(&index, ALL_TASKS_QUERY), Vec::<Id>::new());
+        assert_eq!(search(&index, WORK_QUERY), Vec::<Id>::new());
+        assert_eq!(search(&index, "@type=task AND @archived=true"), [task]);
+
+        space.set_archived(project, false).unwrap();
+        index.update_note(&space, project, &|_| None).unwrap();
+        assert_eq!(search(&index, "@archived=any AND @due-on?"), [project]);
+        space.set_archived(task, false).unwrap();
+        index.update_note(&space, task, &|_| None).unwrap();
+        assert_eq!(search(&index, WORK_QUERY), [task]);
+        assert_eq!(search(&index, "@type=task AND @due-on? AND @scheduled-on?"), [task]);
+    }
 
     #[test]
     fn title_search_matches_only_titles_and_prioritizes_exact_matches_across_spaces() {

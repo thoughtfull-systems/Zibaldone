@@ -42,15 +42,17 @@ impl Window {
         } else {
             self.work_status_button(space, id, tree, false).upcast()
         };
-        fields.extend([
-            ("Status", status),
-            (
-                "Scheduled date",
-                self.date_control(space, item, tree, "scheduled-on", false).upcast(),
-            ),
-            ("Due date", self.date_control(space, item, tree, "due-on", false).upcast()),
-            ("Parent", self.parent_control(space, item, tree).upcast()),
-        ]);
+        fields.push(("Status", status));
+        if !item.archived {
+            fields.extend([
+                (
+                    "Scheduled date",
+                    self.date_control(space, item, tree, "scheduled-on", false).upcast(),
+                ),
+                ("Due date", self.date_control(space, item, tree, "due-on", false).upcast()),
+            ]);
+        }
+        fields.push(("Parent", self.parent_control(space, item, tree).upcast()));
         if item.note.type_name == schema::TASK && !item.note.is_task_occurrence() {
             fields.push(("Recurrence", self.recurrence_control(space, id, tree).upcast()));
         }
@@ -436,7 +438,7 @@ impl Window {
         // Keep the shared actions in the same order in both menus.
         let dates: Vec<_> = [("Add schedule date", "scheduled-on"), ("Add due date", "due-on")]
             .into_iter()
-            .filter(|(_, field)| tree.date(note, field).is_none())
+            .filter(|(_, field)| !item.archived && tree.date(note, field).is_none())
             .collect();
         for (label, field) in &dates {
             append_picker_menu(&menu, label, field);
@@ -463,6 +465,19 @@ impl Window {
                 glib::idle_add_local_once(move || w.edit_work_title(space, note));
             });
             actions.add_action(&rename);
+        }
+        if !item.archived || item.note.meta.archived {
+            let archived = item.archived;
+            menu.append(Some(if archived { "Restore" } else { "Archive" }), Some("task.archive"));
+            let archive = gio::SimpleAction::new("archive", None);
+            let (w, popover) = (self.clone(), popup.downgrade());
+            archive.connect_activate(move |_, _| {
+                if let Some(popup) = popover.upgrade() {
+                    popup.popdown();
+                }
+                w.set_note_archived_at(space, note, !archived);
+            });
+            actions.add_action(&archive);
         }
         menu.append(
             Some(if task { "Delete task…" } else { "Delete project…" }),
@@ -723,7 +738,7 @@ fn project_candidates(tree: &Tree, note: Id) -> Vec<(Id, String)> {
         .map(|(id, item)| (*id, display_title(&item.title).to_owned()))
         .collect();
     candidates
-        .sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        .sort_by_cached_key(|(id, title)| (tree.items[id].archived, title.to_lowercase(), *id));
     candidates
 }
 

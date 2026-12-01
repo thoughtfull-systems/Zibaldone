@@ -548,6 +548,16 @@ Use the note editor's background for the project details sidebar. Replace the or
 minimum with 360 logical pixels, or the width the controls need if they require more room. Let row
 details wrap when the available width can't fit them on one line.
 
+## Archived work
+
+Archived projects and tasks stay in the work hierarchy. Search excludes them by default according to
+the [saved search specification](saved-searches.md#archived-notes).
+
+Archived items have no effective scheduled or due date. When an active item inherits either date,
+skip archived ancestors and continue up the hierarchy. Keep stored dates for restoration. Archive
+state doesn't change completion or ordinary parent links. An independently active descendant keeps
+its archive state when its parent changes.
+
 [decision]: ../decisions/ZIB0025-projects-and-tasks.md
 [document]: space-document.md
 [saved]: saved-searches.md

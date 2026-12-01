@@ -215,4 +215,15 @@ tombstones for the removed notes with their own titles and the deletion timestam
 the series tombstone. Preserve any existing tombstone. This reconciliation covers occurrences that
 another machine creates before it receives the series deletion.
 
+## Archived series and occurrences
+
+The archive flag on an occurrence or its series marks the occurrence as archived. Archiving a series
+pauses creation of occurrences and removes its current occurrence from navigation. When the owner
+restores a series, upkeep resumes with its existing rules and outcomes.
+
+An archived occurrence stays in history. In Keep mode, leave it out when choosing the current open
+occurrence. In sequential modes, an archived open cycle stays at its position until the owner
+restores, completes, or skips it. Archive state never records an outcome. The
+[work specification](projects-and-tasks.md#archived-work) defines how archive state affects dates.
+
 [decision]: ../decisions/ZIB0028-recurring-tasks.md

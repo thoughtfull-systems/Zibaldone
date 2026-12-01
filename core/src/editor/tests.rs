@@ -394,14 +394,20 @@ fn link_titles_change_without_edits_or_undo_steps() {
     let mut e = Editor::new(Body::detached(&text));
     e.move_to(text.len(), false);
     for title in ["**First**", "*Renamed*", ""] {
-        e.set_titles(HashMap::from([(target, title.to_owned())]));
+        e.set_titles(HashMap::from([(
+            target,
+            display::LinkTitle { markdown: title.to_owned(), archived: false },
+        )]));
         let shown = e.display();
         assert_eq!(shown.labels.len(), 1);
         assert_eq!(e.text(), text);
         assert!(!e.can_undo());
     }
     e.insert("!");
-    e.set_titles(HashMap::from([(target, "Later".to_owned())]));
+    e.set_titles(HashMap::from([(
+        target,
+        display::LinkTitle { markdown: "Later".to_owned(), archived: false },
+    )]));
     assert!(e.undo());
     assert_eq!(e.text(), text);
     assert_eq!(e.display().labels[0].text, "Later");
@@ -439,7 +445,10 @@ fn link_picker_preserves_an_explicit_label_with_escapes_and_line_breaks() {
     assert!(e.insert_link(range, &expected, target));
     let links = body::wikilinks(e.text());
     assert_eq!(links[0].label.as_deref(), Some("**café** | \\ ] next"));
-    e.set_titles(HashMap::from([(target, label.to_owned())]));
+    e.set_titles(HashMap::from([(
+        target,
+        display::LinkTitle { markdown: label.to_owned(), archived: false },
+    )]));
     assert_eq!(e.text(), body::wikilink(target, Some(label)));
     e.insert("\nend");
     assert_eq!(e.display().labels, Vec::<display::Label>::new());

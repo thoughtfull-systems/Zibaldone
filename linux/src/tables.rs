@@ -9,7 +9,8 @@ use std::fmt::Write as _;
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene};
 use zib_core::Id;
-use zib_core::body::{Alignment, ListTable};
+use zib_core::body::{Alignment, ListTable, editor_link_targets, note_uri_target};
+use zib_core::editor::display::LinkTitle;
 use zib_core::markup::{self, Block, Inline, Item};
 use zib_core::render::{Image, Kind};
 
@@ -30,11 +31,11 @@ const COLUMN_CHARS: i32 = 40;
 /// The widest a diagram in a cell draws, in pixels.
 const MAX_DIAGRAM_WIDTH: i32 = 480;
 
-/// What a table's cells show from outside their text: the titles of the notes they link to, and the
-/// math and diagrams the core drew, by `drawing_key`.
+/// Resources for table cells: linked note titles and their archive states, and drawings by
+/// `drawing_key`.
 #[derive(Default)]
 pub struct Refs {
-    pub titles: HashMap<Id, String>,
+    pub titles: HashMap<Id, LinkTitle>,
     pub images: HashMap<String, Image>,
 }
 
@@ -107,10 +108,9 @@ fn picture(kind: Kind, source: &str, refs: &Refs) -> Option<gtk::Widget> {
     Some(clamp.upcast())
 }
 
-/// The targets of the wikilinks in `table`, whose titles show in place of links without labels.
+/// The note targets whose titles or archive states the table cells need.
 pub fn link_targets(table: &ListTable) -> Vec<Id> {
-    let cells = table.rows.iter().flatten();
-    cells.flat_map(|cell| zib_core::body::wikilinks(cell)).map(|link| link.target).collect()
+    table.rows.iter().flatten().flat_map(|cell| editor_link_targets(cell)).collect()
 }
 
 /// A grid of `table`'s cells, showing what they link to and the drawings from `refs`.
@@ -314,19 +314,41 @@ fn write_inline(out: &mut String, inline: &Inline, refs: &Refs) {
         Inline::Highlight(inlines) => {
             wrapped("<span background=\"#f5d42e\" bgalpha=\"45%\">", "</span>", inlines);
         }
-        Inline::Link { content, .. } => wrapped(LINK, "</span>", content),
-        Inline::Image { alt, .. } => out.push_str(&glib::markup_escape_text(alt)),
-        Inline::WikiLink { label: Some(label), .. } => wrapped(LINK, "</span>", label),
-        Inline::WikiLink { target, label: None } | Inline::Embed { target, label: None } => {
-            let title = refs.titles.get(target).map_or_else(|| target.to_string(), Clone::clone);
-            let _ = write!(out, "{LINK}{}</span>", glib::markup_escape_text(&title));
+        Inline::Link { url, content } => {
+            if let Some(target) = note_uri_target(url) {
+                note_link(out, target, Some(markup_of(content, refs)), refs);
+            } else {
+                wrapped(LINK, "</span>", content);
+            }
         }
-        Inline::Embed { label: Some(label), .. } => {
-            let _ = write!(out, "{LINK}{}</span>", glib::markup_escape_text(label));
+        Inline::Image { alt, .. } => out.push_str(&glib::markup_escape_text(alt)),
+        Inline::WikiLink { target, label } => {
+            note_link(out, *target, label.as_ref().map(|label| markup_of(label, refs)), refs);
+        }
+        Inline::Embed { target, label } => {
+            note_link(
+                out,
+                *target,
+                label.as_ref().map(|label| glib::markup_escape_text(label).into()),
+                refs,
+            );
         }
         Inline::SoftBreak => out.push(' '),
         Inline::HardBreak => out.push('\n'),
     }
+}
+
+fn note_link(out: &mut String, target: Id, label: Option<String>, refs: &Refs) {
+    let title = refs.titles.get(&target);
+    let label = label.unwrap_or_else(|| {
+        title.map_or_else(
+            || target.to_string(),
+            |title| glib::markup_escape_text(&title.markdown).into(),
+        )
+    });
+    let (open, close) =
+        if title.is_some_and(|title| title.archived) { ("<i>", "</i>") } else { ("", "") };
+    let _ = write!(out, "{LINK}{open}{label}{close}</span>");
 }
 
 /// The look of inline code, as in the editor.

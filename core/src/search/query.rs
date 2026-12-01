@@ -274,6 +274,18 @@ fn error(message: impl Into<String>) -> Error {
 }
 
 impl Clause<'_> {
+    pub fn archive_value(&self) -> Result<Option<bool>> {
+        if matches!(self.op, Operator::Equal) {
+            match self.value.as_str() {
+                "any" => return Ok(None),
+                "false" => return Ok(Some(false)),
+                "true" => return Ok(Some(true)),
+                _ => {}
+            }
+        }
+        Err(error("Use @archived=any, @archived=false, or @archived=true"))
+    }
+
     pub fn note_id(&self) -> Result<Id> {
         if !matches!(self.op, Operator::Equal) {
             return Err(error("Use @id= followed by a note ID"));

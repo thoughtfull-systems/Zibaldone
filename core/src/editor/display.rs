@@ -9,7 +9,7 @@ mod drawings;
 pub use drawings::{Drawing, Paragraph, Rendered};
 
 use crate::editing::Drawing as SourceDrawing;
-use crate::editing::{QuotedLine, Span, Style, list_pads, quoted_lines, spans};
+use crate::editing::{QuotedLine, Span, Style, list_pads, quoted_lines, spans_with_archived_links};
 use crate::markup::{self, Inline};
 use crate::{Id, body};
 
@@ -71,6 +71,13 @@ pub struct Label {
     pub range: Range<usize>,
     pub text: String,
     pub styles: Vec<Styled>,
+}
+
+/// The title and effective archive state of a linked note.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkTitle {
+    pub markdown: String,
+    pub archived: bool,
 }
 
 /// An available image's natural size in pixels.
@@ -156,7 +163,7 @@ pub fn with_resources(
     image: &mut dyn FnMut(Id) -> Option<ImageSize>,
     render: &mut dyn FnMut(&SourceDrawing) -> Option<Rendered>,
 ) -> Display {
-    with_previews(text, selection, title, image, render, &mut |_, _| None)
+    with_previews(text, selection, title, &|_| false, image, render, &mut |_, _| None)
 }
 
 /// Reuses each occurrence's settled preview only while its current source has no render result.
@@ -164,13 +171,14 @@ pub(super) fn with_previews(
     text: &str,
     selection: &Range<usize>,
     title: &mut dyn FnMut(Id) -> Option<String>,
+    archived: &dyn Fn(Id) -> bool,
     image: &mut dyn FnMut(Id) -> Option<ImageSize>,
     render: &mut dyn FnMut(&SourceDrawing) -> Option<Rendered>,
     preview: &mut dyn FnMut(&Range<usize>, &SourceDrawing) -> Option<SourceDrawing>,
 ) -> Display {
     let mut display = Display::default();
     let mut syntax = Vec::new();
-    let found = spans(text);
+    let found = spans_with_archived_links(text, archived);
     let tables: Vec<Range<usize>> = found
         .iter()
         .filter(|span| span.style == Style::Table && span.touches(selection))

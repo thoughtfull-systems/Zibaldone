@@ -137,7 +137,7 @@ pub struct Editor {
     drawings: HashMap<Drawing, display::Rendered>,
     previews: Vec<DrawingPreview>,
     images: HashMap<Id, display::ImageSize>,
-    titles: HashMap<Id, String>,
+    titles: HashMap<Id, display::LinkTitle>,
     doc: LoroDoc,
     note: Option<Id>,
     body: LoroText,
@@ -243,7 +243,8 @@ impl Editor {
         display::with_previews(
             &self.text,
             selection,
-            &mut |id| self.titles.get(&id).cloned(),
+            &mut |id| self.titles.get(&id).map(|title| title.markdown.clone()),
+            &|id| self.titles.get(&id).is_some_and(|title| title.archived),
             &mut |id| self.images.get(&id).copied(),
             &mut |drawing| self.drawings.get(drawing).cloned(),
             &mut |range, source| {
@@ -255,8 +256,8 @@ impl Editor {
         )
     }
 
-    /// Updates titles without editing the body or its undo history.
-    pub fn set_titles(&mut self, titles: HashMap<Id, String>) {
+    /// Updates linked titles and archive styles without editing the body or its undo history.
+    pub fn set_titles(&mut self, titles: HashMap<Id, display::LinkTitle>) {
         self.titles = titles;
     }
 

@@ -11,6 +11,7 @@ use tokio::sync::{Mutex, Notify, oneshot};
 use zib_core::address::{Address, MachineKey};
 use zib_core::agent::Agent;
 use zib_core::channel::Dirs;
+use zib_core::editor::display::LinkTitle;
 use zib_core::files::{self, Blobs, GarbageRecords};
 use zib_core::instance::NoteRead;
 use zib_core::net::{Nearby, Network, Node, OpenNote, Pairing};
@@ -92,6 +93,7 @@ pub struct MemberSync {
 /// A note, as the note list shows it.
 #[derive(Clone, Debug)]
 pub struct NoteRow {
+    pub archived: bool,
     pub id: Id,
     pub title: String,
     pub plain: String,
@@ -102,6 +104,7 @@ pub struct NoteRow {
 impl From<NoteRow> for Hit {
     fn from(note: NoteRow) -> Self {
         Self {
+            archived: note.archived,
             id: note.id,
             title: note.plain,
             type_name: note.type_name,
@@ -477,6 +480,7 @@ impl State {
                 let note = space.note(id).ok()?;
                 let title = space.title(id).ok()?;
                 Some(NoteRow {
+                    archived: note.archive_source(&space).is_some(),
                     id,
                     title: title.markdown,
                     plain: title.plain,
@@ -498,10 +502,11 @@ impl State {
         &self,
         space_id: Id,
         id: Id,
-    ) -> Result<(Note, Vec<(String, Value)>)> {
+    ) -> Result<(Note, Vec<(String, Value)>, Option<Id>)> {
         let space = self.space(space_id).await?;
         let space = space.lock().await;
         let note = space.note(id)?;
+        let archive_source = note.archive_source(&space);
         let mut fields = vec![
             ("created-at".into(), Value::Timestamp(note.meta.created_at)),
             ("updated-at".into(), Value::Timestamp(note.meta.updated_at)),
@@ -536,8 +541,11 @@ impl State {
                 }
             }
         }
+        if archive_source.is_some() {
+            fields.retain(|(name, _)| !matches!(name.as_str(), "due-on" | "scheduled-on"));
+        }
         fields.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok((note, fields))
+        Ok((note, fields, archive_source))
     }
 
     pub(crate) async fn read_note(&self, note: Id) -> Result<NoteRead> {
@@ -555,6 +563,18 @@ impl State {
 
     /// The markdown titles of notes in any space this machine holds.
     pub async fn titles(&self, targets: &[Id]) -> HashMap<Id, String> {
+        self.link_titles(targets)
+            .await
+            .into_iter()
+            .map(|(id, title)| (id, title.markdown))
+            .collect()
+    }
+
+    /// The titles and archive states of notes in any space this machine holds.
+    pub async fn link_titles(&self, targets: &[Id]) -> HashMap<Id, LinkTitle> {
+        if targets.is_empty() {
+            return HashMap::new();
+        }
         let spaces: Vec<Arc<Mutex<Space>>> =
             self.node.spaces().lock().await.values().cloned().collect();
         let mut out = HashMap::new();
@@ -565,9 +585,11 @@ impl State {
                     continue;
                 }
                 if let Ok(title) = space.title(*target) {
-                    out.insert(*target, title.markdown);
+                    let archived =
+                        space.note(*target).is_ok_and(|n| n.archive_source(&space).is_some());
+                    out.insert(*target, LinkTitle { markdown: title.markdown, archived });
                 } else if let Some(tombstone) = space.tombstone(*target) {
-                    out.insert(*target, tombstone.title);
+                    out.insert(*target, LinkTitle { markdown: tombstone.title, archived: false });
                 }
             }
         }
@@ -757,15 +779,46 @@ impl State {
         Ok(deleted)
     }
 
+    pub(crate) async fn set_note_archived(
+        &self,
+        space_id: Id,
+        id: Id,
+        archived: bool,
+    ) -> Result<()> {
+        let store = self.store.lock().await;
+        let space = self.space(space_id).await?;
+        let mut space = space.lock().await;
+        let task = space.note(id)?.type_name == schema::TASK;
+        space.set_archived(id, archived)?;
+        let realized =
+            if task { space.realize_recurrences(zib_core::recurrence::today()) } else { Ok(false) };
+        let saved = store.save_space(&space);
+        let indexed = if matches!(realized, Ok(false)) {
+            let blobs = self.blobs(space_id);
+            self.indexes
+                .lock()
+                .expect("unpoisoned")
+                .get_mut(&space_id)
+                .map(|index| index.update_note(&space, id, &|hash| fs_text(&blobs, hash)))
+        } else {
+            None
+        };
+        let indexed = indexed.unwrap_or_else(|| self.index(space_id, &space));
+        self.changed_here(space_id);
+        self.send_ui(UiEvent::Changed(space_id));
+        realized.and(saved).and(indexed)
+    }
+
     /// Searches full text for the link picker.
     pub fn search(&self, query: &str, limit: usize) -> Vec<(Id, Hit)> {
         let indexes = self.indexes.lock().expect("unpoisoned");
         let mut hits = Vec::new();
         for (space, index) in indexes.iter() {
-            if let Ok(found) = index.search(query, limit) {
+            if let Ok(found) = index.search_including_archived(query, limit) {
                 hits.extend(found.into_iter().map(|hit| (*space, hit)));
             }
         }
+        hits.sort_by_key(|(_, hit)| hit.archived);
         hits.truncate(limit);
         hits
     }

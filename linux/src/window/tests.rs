@@ -660,6 +660,7 @@ fn work_rows_align_details_and_offer_project_actions_in_a_context_menu() {
             "Clear",
             "Move…",
             "Rename…",
+            "Archive",
             "Delete project…"
         ]
     );
@@ -2321,6 +2322,7 @@ fn task_actions_choose_parent_without_an_inline_parent_selector() {
             "Waiting…",
             "Move…",
             "Rename…",
+            "Archive",
             "Delete task…"
         ]
     );
@@ -2734,6 +2736,88 @@ fn default_editor_edits_the_shared_body_and_keeps_it_through_navigation_and_clos
 }
 
 #[test]
+fn archived_notes_keep_the_editor_and_appear_last_in_pickers() {
+    init_gtk();
+    let runtime = crate::app::test_runtime();
+    let root = tempfile::tempdir().unwrap();
+    let state = runtime.block_on(State::for_test(Dirs::under(root.path()))).unwrap();
+    let (space, archived, other, active) = runtime.block_on(async {
+        let space = state.spaces().await[0].0;
+        let archived = state.create_note(space, "# Garden\n\nOld planting plans").await.unwrap();
+        let other = state.create_space("Other").await.unwrap();
+        let active = state.create_note(other, "# Garden notes").await.unwrap();
+        (space, archived, other, active)
+    });
+    let app = adw::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = Window::new(&app, state.clone());
+    let inner = window.inner();
+    present(inner.window.upcast_ref());
+    window.open_note(space, archived);
+    until(|| inner.archive.is_visible() && inner.rows.borrow().contains(&(space, archived)));
+    let font = |widget: &gtk::Widget| widget.pango_context().font_description().unwrap();
+    let active_font = inner.widget.body_font().unwrap();
+    let active_color = inner.widget.color();
+    inner.archive.emit_clicked();
+    until(|| {
+        inner.archive.label().as_deref() == Some("Restore")
+            && !inner.rows.borrow().contains(&(space, archived))
+    });
+    assert_eq!(inner.widget.body_font(), Some(active_font.clone()));
+    assert_eq!(inner.widget.color(), active_color);
+    assert_eq!(inner.widget.text().as_deref(), Some("# Garden\n\nOld planting plans"));
+
+    inner.search.buffer().set_text("@archived=any AND garden");
+    until(|| *inner.rows.borrow() == [(other, active), (space, archived)]);
+    let row = inner.list.row_at_index(1).unwrap();
+    let labels = descendants(&row);
+    let active_labels = descendants(&inner.list.row_at_index(0).unwrap());
+    for class in ["zib-work-title-text", "zib-result-snippet"] {
+        let matching = |label: &&gtk::Widget| label.has_css_class(class);
+        let active = active_labels.iter().find(matching).unwrap();
+        let archived = labels.iter().find(matching).unwrap();
+        let mut expected = font(active);
+        if class == "zib-work-title-text" {
+            expected.set_style(gtk::pango::Style::Italic);
+            assert!(archived.color().alpha() < active.color().alpha());
+        } else {
+            assert_eq!(archived.color(), active.color());
+        }
+        assert_eq!(font(archived), expected);
+    }
+
+    window.open_quick_search();
+    let widgets = descendants(&inner.quick_search);
+    let entry =
+        widgets.iter().find_map(|widget| widget.downcast_ref::<gtk::SearchEntry>()).unwrap();
+    let list = widgets.iter().find_map(|widget| widget.downcast_ref::<gtk::ListBox>()).unwrap();
+    entry.set_text("Garden");
+    until(|| list.row_at_index(1).is_some_and(|row| row.has_css_class("zib-archived")));
+    let active_row = list.row_at_index(0).unwrap();
+    let archived_row = list.row_at_index(1).unwrap();
+    assert_archived_picker_title(&active_row, &archived_row);
+    inner.quick_search.popdown();
+
+    assert_eq!(state.search("Garden", 1)[0].1.id, active);
+    window.open_note(other, active);
+    until(|| inner.archive.label().as_deref() == Some("Archive") && inner.archive.is_visible());
+    let picks = glib::MainContext::default().block_on(window.link_candidates("Garden".into()));
+    assert!(picks.iter().any(|pick| matches!(pick, LinkPick::Note(note)
+        if note.hit.id == archived && note.hit.archived)));
+    window.open_note(space, archived);
+    until(|| inner.archive.label().as_deref() == Some("Restore"));
+    inner.archive.emit_clicked();
+    until(|| inner.archive.label().as_deref() == Some("Archive") && inner.archive.is_sensitive());
+    assert_eq!(inner.widget.body_font(), Some(active_font));
+    assert_eq!(inner.widget.color(), active_color);
+    inner.search.buffer().set_text("");
+    until(|| inner.rows.borrow().contains(&(space, archived)));
+    window.close_editor();
+    runtime.block_on(state.finish());
+    inner.window.destroy();
+}
+
+#[test]
 fn quick_search_opens_the_result_selected_with_the_arrow_keys() {
     init_gtk();
     let runtime = crate::app::test_runtime();
@@ -2840,6 +2924,22 @@ fn picker_has_recurring_task(list: &gtk::ListBox) -> bool {
         .any(|row| picker_badges(&row) == (Some("task".into()), true))
 }
 
+fn picker_label(row: &gtk::ListBoxRow, class: &str) -> gtk::Widget {
+    descendants(row)
+        .into_iter()
+        .find(|label| label.is::<gtk::Label>() && label.has_css_class(class))
+        .unwrap()
+}
+
+fn assert_archived_picker_title(active: &gtk::ListBoxRow, archived: &gtk::ListBoxRow) {
+    let active = picker_label(active, "title");
+    let archived = picker_label(archived, "title");
+    let style = |label: &gtk::Widget| label.pango_context().font_description().unwrap().style();
+    assert_eq!(style(&active), gtk::pango::Style::Normal);
+    assert_eq!(style(&archived), gtk::pango::Style::Italic);
+    assert!(archived.color().alpha() < active.color().alpha());
+}
+
 #[test]
 fn link_picker_creates_a_note_from_the_search_and_links_to_it() {
     init_gtk();
@@ -2849,6 +2949,8 @@ fn link_picker_creates_a_note_from_the_search_and_links_to_it() {
     let (space, source) = runtime.block_on(async {
         let space = state.spaces().await[0].0;
         state.create_note(space, "Existing topic").await.unwrap();
+        let archived = state.create_note(space, "Existing topic archive").await.unwrap();
+        state.set_note_archived(space, archived, true).await.unwrap();
         add_recurring_picker_task(&state, space).await;
         (space, state.create_note(space, "See [[").await.unwrap())
     });
@@ -2875,8 +2977,14 @@ fn link_picker_creates_a_note_from_the_search_and_links_to_it() {
     search.set_text("Recurring review");
     until(|| picker_has_recurring_task(&list));
     search.set_text("Existing topic");
-    until(|| list.selected_row().is_some_and(|row| row.index() == 1));
+    until(|| list.row_at_index(2).is_some());
+    assert_eq!(list.selected_row().unwrap().index(), 1);
     assert_eq!(picker_badges(&list.selected_row().unwrap()), (Some("note".into()), false));
+    let active_row = list.row_at_index(1).unwrap();
+    let archive_row = list.row_at_index(2).unwrap();
+    assert_archived_picker_title(&active_row, &archive_row);
+    let subtitle = picker_label(&archive_row, "subtitle").pango_context();
+    assert_eq!(subtitle.font_description().unwrap().style(), gtk::pango::Style::Normal);
     search.set_text("  New topic & details  ");
     until(|| list.selected_row().is_some_and(|row| row.index() == 0));
     search.emit_by_name::<()>("activate", &[]);
@@ -3044,7 +3152,7 @@ fn note_metadata_shows_the_note_id_and_populated_fields_without_selecting_them()
     assert_eq!(values[1].0, "id");
     assert_eq!(values[1].1.text(), file.to_string());
     assert_eq!(values[2].0, "updated-at");
-    let (stored, mut fields) = runtime.block_on(state.note_with_fields(space, file)).unwrap();
+    let (stored, mut fields, _) = runtime.block_on(state.note_with_fields(space, file)).unwrap();
     assert_eq!(
         stored.fields["file"].as_string().unwrap().as_str(),
         FileHash::of(bytes).to_string()

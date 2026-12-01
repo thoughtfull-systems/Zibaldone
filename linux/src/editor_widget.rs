@@ -20,7 +20,7 @@ use gtk::{gdk, glib, graphene, pango};
 use zib_core::Id;
 use zib_core::clipboard::{Fragment, MIME, formatted_selection};
 use zib_core::editing::{Drawing, LinkTarget, link_at};
-use zib_core::editor::display::{Display, ImageSize, Look, Rendered, Shape};
+use zib_core::editor::display::{Display, ImageSize, LinkTitle, Look, Rendered, Shape};
 use zib_core::editor::{Direction, EditTarget, Editor, ListKey, Unit};
 
 use crate::checkbox;
@@ -321,6 +321,13 @@ impl Default for EditorWidget {
 }
 
 impl EditorWidget {
+    #[cfg(test)]
+    pub(crate) fn body_font(&self) -> Option<pango::FontDescription> {
+        let lines = self.imp().lines.borrow();
+        let layout = &lines.first()?.layout;
+        layout.font_description().or_else(|| layout.context().font_description())
+    }
+
     /// A conversation message still allows selection, copying, and opening links.
     pub fn set_read_only(&self, read_only: bool) {
         self.imp().read_only.set(read_only);
@@ -362,7 +369,7 @@ impl EditorWidget {
         *self.imp().pick_link.borrow_mut() = Some(Box::new(f));
     }
 
-    pub fn set_titles(&self, titles: HashMap<Id, String>) {
+    pub fn set_titles(&self, titles: HashMap<Id, LinkTitle>) {
         if let Some(editor) = self.imp().editor.borrow_mut().as_mut() {
             editor.set_titles(titles);
         }
@@ -3778,7 +3785,10 @@ mod tests {
         let id: Id = "01k97krzh1fcx9rk9fhsgt1de7".parse().unwrap();
         let text = format!("**[[{id}]]** after\n|end");
         let Some(widget) = widget(&text) else { return };
-        widget.set_titles(HashMap::from([(id, "**café** and a longer title".to_owned())]));
+        widget.set_titles(HashMap::from([(
+            id,
+            LinkTitle { markdown: "**café** and a longer title".to_owned(), archived: false },
+        )]));
         let lines = widget.imp().lines.borrow();
         let line = &lines[0];
         assert_eq!(line.layout.text(), "café and a longer title after");
@@ -3809,7 +3819,10 @@ mod tests {
         let text = format!("[[{id}]] [web](https://example.com)\n|end");
         let Some(widget) = widget(&text) else { return };
         let title = "A title long enough to wrap over several visual lines";
-        widget.set_titles(HashMap::from([(id, title.to_owned())]));
+        widget.set_titles(HashMap::from([(
+            id,
+            LinkTitle { markdown: title.to_owned(), archived: false },
+        )]));
         widget.lay_out(240);
         let lines = widget.imp().lines.borrow();
         let line = &lines[0];
@@ -3832,6 +3845,58 @@ mod tests {
             ),
             Some(LinkTarget::Web("https://example.com".to_owned())),
         );
+    }
+
+    #[test]
+    fn archived_links_italicize_generated_and_explicit_labels_at_full_color() {
+        let id: Id = "01k97krzh1fcx9rk9fhsgt1de7".parse().unwrap();
+        let text =
+            format!("[[{id}]]\n[[{id}#section|Custom label]]\n[Markdown](zib:note/{id})\nend");
+        let widget = widget("|").unwrap();
+        let mut editor = Editor::new(Body::detached(&text));
+        editor.move_to(text.len(), false);
+        widget.set_editor(Some(editor));
+        let title =
+            |archived| HashMap::from([(id, LinkTitle { markdown: "Title".into(), archived })]);
+        let link_attributes = || {
+            widget.imp().lines.borrow()[..3]
+                .iter()
+                .map(|line| {
+                    let attrs = line.layout.attributes().unwrap();
+                    let first = attrs.iterator();
+                    let color = first
+                        .get(pango::AttrType::Foreground)
+                        .unwrap()
+                        .downcast::<pango::AttrColor>()
+                        .unwrap()
+                        .color();
+                    (
+                        first
+                            .get(pango::AttrType::Style)
+                            .and_then(|attr| attr.downcast::<pango::AttrInt>().ok())
+                            .map(|style| style.value()),
+                        (color.red(), color.green(), color.blue()),
+                        first
+                            .get(pango::AttrType::ForegroundAlpha)
+                            .unwrap()
+                            .downcast::<pango::AttrInt>()
+                            .unwrap()
+                            .value(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        widget.set_titles(title(false));
+        let active = link_attributes();
+        widget.set_titles(title(true));
+        let archived = link_attributes();
+        for ((active_style, color, alpha), archived) in active.into_iter().zip(archived) {
+            assert_eq!(active_style, None);
+            assert_eq!(alpha, i32::from(u16::MAX));
+            let italic = pango::AttrInt::new_style(pango::Style::Italic).value();
+            assert_eq!(archived, (Some(italic), color, alpha));
+        }
+        assert_eq!(widget.text().as_deref(), Some(text.as_str()));
     }
 
     #[test]

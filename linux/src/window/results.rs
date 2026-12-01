@@ -38,7 +38,12 @@ impl Window {
                     let mut notes = Vec::new();
                     for (space, _) in &spaces {
                         notes.extend(
-                            state.notes(*space).await?.into_iter().map(|note| (*space, note)),
+                            state
+                                .notes(*space)
+                                .await?
+                                .into_iter()
+                                .filter(|note| !note.archived)
+                                .map(|note| (*space, note)),
                         );
                     }
                     notes.sort_by(|(a_space, a), (b_space, b)| {
@@ -131,14 +136,16 @@ impl Window {
             .build();
         let heading = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let title = if item.hit.title.trim().is_empty() { "Untitled" } else { &item.hit.title };
-        heading.append(
-            &gtk::Label::builder()
-                .label(title)
-                .css_classes(["zib-work-title-text"])
-                .xalign(0.0)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .build(),
-        );
+        let title = gtk::Label::builder()
+            .label(title)
+            .css_classes(["zib-work-title-text"])
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .build();
+        if item.hit.archived {
+            title.add_css_class("zib-archived-title");
+        }
+        heading.append(&title);
         heading.append(&type_pill(&item.hit.type_name));
         if tree.is_some_and(|tree| tree.recurrence_rules.contains_key(&item.hit.id)) {
             heading.append(&super::tasks::recurrence_indicator());

@@ -108,6 +108,11 @@ fn load(provider: &gtk::CssProvider, icon: &str) {
     provider.load_from_string(&format!(
         r#"
 {COMPACT_CONTROLS}
+label.zib-archived-title,
+.zib-archived label.title {{
+    color: alpha(currentColor, 0.65);
+    font-style: italic;
+}}
 .zib-sidebar {{
     background-color: var(--sidebar-bg-color);
     color: var(--sidebar-fg-color);

@@ -108,6 +108,21 @@ While resizing, keep the visible search sidebar and the main view at least as wi
 require. A drag past the sidebar's minimum still hides it when the pointer reaches 100 logical
 pixels from the sidebar's outer edge.
 
+## Archived notes
+
+An ordinary query, including an empty query, searches active notes. An explicit `@archived`
+condition lets the rest of the expression consider archived notes as well. Use `@archived=true` to
+match archived notes, `@archived=false` to match active notes, and `@archived=any` to match either
+state. These conditions work in Boolean expressions like other conditions. For example,
+`@archived=any AND @type=task` searches tasks in either state. The query rejects other operators and
+values for `@archived`.
+
+Apply the selected sort within each state. Place archived matches after active matches across all
+spaces before applying any result limit. Quick open and quick linking always consider both states
+and use the same priority. The desktop dims and italicizes archived note titles in search results,
+quick open, and the link picker. The editor offers an Archive action for active notes and a Restore
+action for archived notes.
+
 [decision]: ../decisions/ZIB0022-saved-searches.md
 [document]: space-document.md
 [identifiers]: identifiers.md

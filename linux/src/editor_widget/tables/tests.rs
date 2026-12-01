@@ -267,13 +267,17 @@ fn table_reference_reloads_reject_older_results_and_results_from_other_notes() {
     let revision = editor.table_revision();
     editor.reload_tables();
     let refs = || crate::tables::Refs {
-        titles: std::collections::HashMap::from([(id, "new title".to_owned())]),
+        titles: std::collections::HashMap::from([(
+            id,
+            zib_core::editor::display::LinkTitle { markdown: "new title".into(), archived: true },
+        )]),
         ..Default::default()
     };
     editor.set_table(session, revision, source.clone(), refs());
     assert_eq!(grids(&editor)[0], old);
     editor.set_table(session, editor.table_revision(), source.clone(), refs());
-    assert!(label(&grids(&editor)[0], "new title").is_some());
+    let link = label(&grids(&editor)[0], "new title").unwrap().downcast::<gtk::Label>().unwrap();
+    assert!(link.label().contains("<i>new title</i>"));
     editor.set_editor(Some(Editor::new(Body::detached("another note"))));
     editor.set_table(session, editor.table_revision(), source, refs());
     assert_eq!(editor.imp().drawings.borrow().len(), 0);

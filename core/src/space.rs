@@ -91,6 +91,7 @@ impl Policy {
 /// A note's attributes from its `meta` map.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NoteMeta {
+    pub archived: bool,
     pub created_at: Timestamp,
     pub created_by: Option<Id>,
     pub updated_at: Timestamp,
@@ -109,6 +110,18 @@ pub struct Note {
 }
 
 impl Note {
+    /// The note or recurring series whose archive state applies to this note.
+    pub fn archive_source(&self, space: &Space) -> Option<Id> {
+        if self.meta.archived {
+            return Some(self.id);
+        }
+        if !self.is_task_occurrence() {
+            return None;
+        }
+        let series = Id::parse(self.fields.get("series-id")?.as_string()?).ok()?;
+        space.stored_archive(series).ok()?.then_some(series)
+    }
+
     /// Occurrence tasks carry a series link written by the recurrence engine.
     pub fn is_task_occurrence(&self) -> bool {
         self.type_name == schema::TASK && self.fields.contains_key("series-id")
@@ -321,6 +334,7 @@ impl Space {
             body,
             fields,
             &NoteMeta {
+                archived: false,
                 created_at: now,
                 created_by: Some(self.machine),
                 updated_at: now,
@@ -381,12 +395,27 @@ impl Space {
             body: text("body"),
             fields,
             meta: NoteMeta {
+                archived: meta.get("archived") == Some(&LoroValue::Bool(true)),
                 created_at: number("created-at", "created"),
                 created_by: machine("created-by"),
                 updated_at: number("updated-at", "updated"),
                 updated_by: machine("updated-by"),
             },
         })
+    }
+
+    pub(crate) fn stored_archive(&self, id: Id) -> Result<bool> {
+        let meta = child_map(&self.note_map(id)?, "meta")?;
+        Ok(matches!(meta.get("archived"), Some(ValueOrContainer::Value(LoroValue::Bool(true)))))
+    }
+
+    /// Archives or restores one note.
+    pub fn set_archived(&mut self, id: Id, archived: bool) -> Result<()> {
+        if self.stored_archive(id)? == archived {
+            return Ok(());
+        }
+        child_map(&self.note_map(id)?, "meta")?.insert("archived", archived)?;
+        self.note_edited(id)
     }
 
     /// The body of a note, for an editor to change directly.
@@ -601,6 +630,9 @@ impl Space {
         }
         target.insert_note(id, &note.type_name, &note.body, &[])?;
         let destination = target.note_map(id)?;
+        if note.meta.archived {
+            child_map(&destination, "meta")?.insert("archived", true)?;
+        }
         let fields = child_map(&destination, "fields")?;
         for (name, value) in &note.fields {
             fields.insert(name, value.clone())?;
@@ -1077,6 +1109,29 @@ mod tests {
         let updates = stale.updates_since(&a.version()).unwrap().unwrap();
         a.import_checked(&updates).unwrap();
         assert!(a.members().iter().all(|m| m.id != phone));
+    }
+
+    #[test]
+    fn note_archiving_syncs_restores_and_moves_with_the_note() {
+        let mut first = space();
+        let note = first.create_note(schema::NOTE, "Old plans").unwrap();
+        let mut second = Space::open(&first.snapshot().unwrap(), Id::generate()).unwrap();
+        assert!(!second.note(note).unwrap().meta.archived);
+        first.set_archived(note, true).unwrap();
+        second.import_checked(&first.snapshot().unwrap()).unwrap();
+        let archived = second.note(note).unwrap();
+        assert_eq!(archived.archive_source(&second), Some(note));
+        assert_eq!(archived.body, "Old plans");
+        assert!(second.tombstone(note).is_none());
+
+        second.set_archived(note, false).unwrap();
+        first.import_checked(&second.snapshot().unwrap()).unwrap();
+        assert!(!first.note(note).unwrap().meta.archived);
+        first.set_archived(note, true).unwrap();
+        let mut destination = space();
+        first.move_note_to(note, &mut destination).unwrap();
+        assert!(destination.note(note).unwrap().meta.archived);
+        assert_eq!(destination.note(note).unwrap().body, "Old plans");
     }
 
     #[test]
