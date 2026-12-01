@@ -10,6 +10,64 @@ use pulldown_cmark::{Event, Parser, Tag};
 
 use super::*;
 
+#[test]
+fn reply_and_transcript_render_bold_prices_as_text() {
+    use crate::editing::{self, Drawing, Style};
+
+    let reply = concat!(
+        "Amias around **$489** and Leap V2s around **$626**. ",
+        "[Listings](https://example.com/$123)\n\n",
+        "**$579 for an Amia** and **$749 for a Leap**.\n\n",
+        "Budget **$10** and the literal `$12`.\n\n",
+        "Already escaped **\\$89** and **\\$95**.\n\n",
+        "Inline $2 + 2$.\n\n$$x^2$$\n\n```sh\nprintf '$3 $4'\n```",
+    );
+    let turn = Turn {
+        context: None,
+        error: None,
+        items: Vec::new(),
+        message: "Find refurbished chairs".into(),
+        model: "test-model".into(),
+        pending_text: String::new(),
+        reply: reply.into(),
+        reported_models: Vec::new(),
+        status: Status::Complete,
+        tools: Vec::new(),
+    };
+    let markdown = turn.reply_markdown().into_owned();
+    let session = Session { turns: vec![turn], ..Session::default() };
+    let transcript = session.transcript();
+    assert_eq!(session.turns[0].reply, reply);
+    assert!(transcript.contains(&markdown));
+    for text in [markdown.as_str(), transcript.as_str()] {
+        let bold: Vec<_> = editing::spans(text)
+            .into_iter()
+            .filter(|span| span.style == Style::Strong)
+            .map(|span| &text[span.range])
+            .collect();
+        assert_eq!(
+            bold,
+            [
+                r"**\$489**",
+                r"**\$626**",
+                r"**\$579 for an Amia**",
+                r"**\$749 for a Leap**",
+                r"**\$10**",
+                r"**\$89**",
+                r"**\$95**",
+            ]
+        );
+        assert!(text.contains("[Listings](https://example.com/$123)"));
+        assert!(text.contains("the literal `$12`"));
+        assert!(text.contains("printf '$3 $4'"));
+        let drawings: Vec<_> = editing::drawings(text).into_iter().map(|d| d.drawing).collect();
+        assert_eq!(
+            drawings,
+            [Drawing::InlineMath("2 + 2".into()), Drawing::DisplayMath("x^2".into())]
+        );
+    }
+}
+
 struct TestHost {
     notes: Mutex<BTreeMap<Id, Value>>,
     prompt: Mutex<String>,
