@@ -68,6 +68,10 @@ the query runs. Other field kinds keep their existing input rules. The `due` sor
 due dates ascending, undated items last, then case-insensitive title and stable identifiers. Apply
 the same ordering across spaces before limiting results.
 
+Before comparing titles and identifiers in the `due` sort, compare effective scheduled dates from
+earliest to latest. Within each group sharing a due date, including the group without a due date,
+place items without a scheduled date last.
+
 The initial work query is:
 
 ```text

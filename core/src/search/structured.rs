@@ -46,7 +46,9 @@ impl Sort {
 
     const fn sql(self) -> &'static str {
         match self {
-            Self::Due => "(due IS NULL), due, n.title COLLATE NOCASE, n.id",
+            Self::Due => {
+                "(due IS NULL), due, (scheduled IS NULL), scheduled, n.title COLLATE NOCASE, n.id"
+            }
             Self::Relevance => "score, n.updated DESC, n.id",
             Self::Modified => "n.updated DESC, n.id",
             Self::Recurrence => "(recurrence IS NULL), recurrence DESC, n.id",
@@ -65,6 +67,7 @@ struct RankedHit {
     due: Option<String>,
     modified: i64,
     recurrence: Option<String>,
+    scheduled: Option<String>,
     score: f64,
 }
 
@@ -82,6 +85,8 @@ impl RankedHit {
                 .is_none()
                 .cmp(&other.due.is_none())
                 .then_with(|| self.due.cmp(&other.due))
+                .then_with(|| self.scheduled.is_none().cmp(&other.scheduled.is_none()))
+                .then_with(|| self.scheduled.cmp(&other.scheduled))
                 .then_with(|| Sort::compare_titles(&self.hit.title, &other.hit.title)),
             Sort::Modified => modified(),
             Sort::Recurrence => other.recurrence.cmp(&self.recurrence),
@@ -312,12 +317,17 @@ impl Statement {
         let score = if scores.is_empty() { "0.0".into() } else { scores.join(" + ") };
         let excerpts =
             if excerpts.is_empty() { String::new() } else { format!(", {}", excerpts.join(", ")) };
+        let scheduled = if sort == Sort::Due {
+            "(SELECT text FROM filters WHERE note = n.id AND field = 'scheduled-on' LIMIT 1)"
+        } else {
+            "NULL"
+        };
         write!(
             sql,
             "SELECT n.id, n.title, n.updated, {score} AS score, \
             (SELECT text FROM filters WHERE note = n.id AND field = 'due-on' LIMIT 1) AS due, \
             (SELECT text FROM filters WHERE note = n.id AND field = 'recurrence-on' LIMIT 1)
-                AS recurrence, n.type, n.archived{excerpts} FROM notes n"
+                AS recurrence, {scheduled} AS scheduled, n.type, n.archived{excerpts} FROM notes n"
         )
         .unwrap();
         for (n, m) in self.matches.iter().enumerate() {
@@ -336,7 +346,7 @@ impl Statement {
         let count = self.matches.iter().filter(|m| m.scored).count();
         let rows = statement.query_map(params_from_iter(&self.args), |row| {
             let highlighted = (0..count)
-                .map(|index| row.get::<_, Option<String>>(index + 8))
+                .map(|index| row.get::<_, Option<String>>(index + 9))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((
                 row.get::<_, String>(0)?,
@@ -347,13 +357,24 @@ impl Statement {
                 row.get(5)?,
                 row.get(6)?,
                 row.get(7)?,
+                row.get(8)?,
                 highlighted,
             ))
         })?;
         let mut hits = Vec::new();
         for row in rows {
-            let (id, title, modified, score, due, recurrence, type_name, archived, highlighted) =
-                row?;
+            let (
+                id,
+                title,
+                modified,
+                score,
+                due,
+                recurrence,
+                scheduled,
+                type_name,
+                archived,
+                highlighted,
+            ) = row?;
             let snippets = super::snippets::collect(highlighted.into_iter().flatten());
             let snippet = snippets.first().cloned().unwrap_or_default();
             hits.push(RankedHit {
@@ -361,6 +382,7 @@ impl Statement {
                 due,
                 modified,
                 recurrence,
+                scheduled,
                 score,
             });
         }
@@ -373,6 +395,41 @@ mod tests {
     use crate::{Error, Space, schema};
 
     use super::*;
+
+    // Checks the projects and tasks specification's due-date sort within and across spaces.
+    #[test]
+    fn due_sort_breaks_ties_by_schedule_before_limiting_results() {
+        use crate::schema::Value;
+
+        let machine = Id::generate();
+        let mut first = Space::create(machine).unwrap();
+        let mower = first.create_work(schema::TASK, "Change mower blade", None).unwrap();
+        let tire_pressure =
+            first.create_work(schema::TASK, "Check tire pressure on cars", None).unwrap();
+        let deadline = first.create_work(schema::TASK, "File paperwork", None).unwrap();
+        first.set_field(deadline, "due-on", &Value::Date("2026-12-01".into())).unwrap();
+        first.set_field(tire_pressure, "scheduled-on", &Value::Date("2026-11-28".into())).unwrap();
+
+        let mut second = Space::create(machine).unwrap();
+        let service = second.create_work(schema::TASK, "Book service", None).unwrap();
+        let renewal = second.create_work(schema::TASK, "Renew registration", None).unwrap();
+        second.set_field(renewal, "due-on", &Value::Date("2026-12-01".into())).unwrap();
+        for (task, date) in [(renewal, "2026-11-30"), (service, "2026-11-29")] {
+            second.set_field(task, "scheduled-on", &Value::Date(date.into())).unwrap();
+        }
+
+        let mut first_index = Index::in_memory().unwrap();
+        let mut second_index = Index::in_memory().unwrap();
+        first_index.rebuild(&first, &|_| None).unwrap();
+        second_index.rebuild(&second, &|_| None).unwrap();
+        let indexes = [(first.id().unwrap(), &first_index), (second.id().unwrap(), &second_index)];
+
+        let hits = search_indexes([indexes[0]], "@type=task @due-on!?", Sort::Due, 1).unwrap();
+        assert_eq!(hits[0].1.id, tire_pressure);
+        let hits = search_indexes(indexes, "@type=task", Sort::Due, 5).unwrap();
+        let ids: Vec<_> = hits.into_iter().map(|(_, hit)| hit.id).collect();
+        assert_eq!(ids, [renewal, deadline, tire_pressure, service, mower]);
+    }
 
     #[test]
     fn timestamp_metadata_searches_all_types_and_refreshes_on_updates() {
