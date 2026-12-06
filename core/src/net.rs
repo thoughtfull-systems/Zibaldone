@@ -323,7 +323,16 @@ impl Node {
                 let ours = found.lock().await.version();
                 sync::send(&mut send, &Message::Watching { note, version: ours }).await?;
                 let stream = tokio::io::join(recv, send);
-                return sync::live(stream, &found, machine, &version, local, cursors, events).await;
+                return sync::live(
+                    stream,
+                    &found,
+                    (machine, peer),
+                    &version,
+                    local,
+                    cursors,
+                    events,
+                )
+                .await;
             }
             other => {
                 let reason = format!("unexpected {other:?}");
@@ -526,7 +535,9 @@ impl Node {
             return Ok(());
         };
         let mut stream = tokio::io::join(recv, send);
-        let result = sync::live(&mut stream, space, peer, &theirs, local, cursors, events).await;
+        let result =
+            sync::live(&mut stream, space, (peer, address.key), &theirs, local, cursors, events)
+                .await;
         // The other machine then reads this one's `unwatch` before the connection closes.
         close_after_sent(&connection, stream.into_inner().1).await;
         result

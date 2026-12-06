@@ -130,6 +130,58 @@ fn descendants(root: &impl IsA<gtk::Widget>) -> Vec<gtk::Widget> {
     result
 }
 
+#[test]
+fn synchronization_settings_show_shares_and_confirm_machine_removal() {
+    init_gtk();
+    let runtime = crate::app::test_runtime();
+    let root = tempfile::tempdir().unwrap();
+    let state = runtime.block_on(State::for_test(Dirs::under(root.path()))).unwrap();
+    let machine = Id::generate();
+    runtime.block_on(async {
+        let id = state.spaces().await[0].0;
+        let space = state.node.spaces().lock().await[&id].clone();
+        let key = zib_core::address::MachineKey([21; 32]);
+        space.lock().await.add_machine(machine, key, "Laptop", crate::state::POLICY).unwrap();
+    });
+    let app = adw::Application::builder().flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    let window = Window::new(&app, state);
+    let host = &window.inner().window;
+    present(&window.gtk_window());
+    WidgetExt::activate_action(host, "win.settings", None).unwrap();
+    until(|| host.visible_dialog().is_some());
+    let settings = host.visible_dialog().unwrap().downcast::<adw::PreferencesDialog>().unwrap();
+    settings.set_visible_page_name("synchronization");
+    let page = settings.visible_page().unwrap();
+    let laptop = || {
+        descendants(&page)
+            .into_iter()
+            .filter_map(|widget| widget.downcast::<adw::ExpanderRow>().ok())
+            .find(|row| row.title() == "Laptop")
+    };
+    until(|| laptop().is_some());
+    let row = laptop().unwrap();
+    assert_eq!(row.subtitle(), "Default");
+    row.set_expanded(true);
+    let remove = descendants(&row)
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+        .find(|button| button.label().as_deref() == Some("Remove machine…"))
+        .unwrap();
+    for response in ["cancel", "remove"] {
+        assert!(laptop().is_some());
+        remove.emit_clicked();
+        until(|| host.visible_dialog().and_downcast::<adw::AlertDialog>().is_some());
+        let confirm = host.visible_dialog().unwrap().downcast::<adw::AlertDialog>().unwrap();
+        assert_eq!(confirm.heading().as_deref(), Some("Remove Laptop?"));
+        confirm.emit_by_name::<()>("response", &[&response]);
+        confirm.close();
+        until(|| remove.is_sensitive());
+    }
+    until(|| laptop().is_none());
+    host.destroy();
+}
+
 fn task_title(window: &Window, title: &str) -> Option<gtk::Entry> {
     descendants(&window.inner().work.widget)
         .into_iter()

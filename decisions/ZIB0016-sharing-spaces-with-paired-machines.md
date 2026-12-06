@@ -1,5 +1,7 @@
 # ZIB0016 Sharing spaces with paired machines
 
+[Decision ZIB0033](ZIB0033-manage-synchronized-machines.md) replaces the choice to omit removal.
+
 ## Context
 
 The [pairing specification](../specs/pairing.md) shares spaces only while two machines pair: each

@@ -799,6 +799,9 @@ impl Space {
         policy: Policy,
     ) -> Result<()> {
         let entry = child_map(&self.doc.get_map(MACHINES), &id.to_string())?;
+        if entry.get("removed").is_some() {
+            return Err(Error::Space(format!("machine {id} was removed from this space")));
+        }
         entry.insert("key", key.to_hex())?;
         entry.insert("name", name)?;
         entry.insert("policy", policy.name())?;
@@ -817,7 +820,15 @@ impl Space {
     /// mark.
     pub fn remove_machine(&mut self, id: Id) -> Result<()> {
         let key = id.to_string();
-        child_map(&self.doc.get_map(MACHINES), &key)?.insert("removed", time::now())?;
+        let machines = self.doc.get_map(MACHINES);
+        if machines.get(&key).is_none() {
+            return Ok(());
+        }
+        let entry = child_map(&machines, &key)?;
+        if entry.get("removed").is_some() {
+            return Ok(());
+        }
+        entry.insert("removed", time::now())?;
         let files = self.doc.get_map(FILES);
         for hash in files.keys() {
             if let Some(ValueOrContainer::Container(entry)) = files.get(&hash)
@@ -1104,6 +1115,10 @@ mod tests {
         a.add_machine(phone, MachineKey([7; 32]), "Phone", Policy::OnDemand).unwrap();
         let mut stale = Space::open(&a.snapshot().unwrap(), phone).unwrap();
         a.remove_machine(phone).unwrap();
+        let removed = a.version();
+        a.remove_machine(phone).unwrap();
+        assert_eq!(a.version(), removed);
+        assert!(a.add_machine(phone, MachineKey([7; 32]), "Phone", Policy::OnDemand).is_err());
         // The removed phone rewrites its entry from a copy that hasn't heard of the removal.
         stale.add_machine(phone, MachineKey([7; 32]), "Phone again", Policy::OnDemand).unwrap();
         let updates = stale.updates_since(&a.version()).unwrap().unwrap();

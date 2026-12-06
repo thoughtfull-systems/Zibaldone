@@ -187,6 +187,21 @@ The app's icon shows the least synced state across the machine's spaces, and ope
 state of each space and when each member last synced. A space that the machine shares with no other
 machine has nothing to sync, so it has no sync state and the icon leaves it out.
 
+## Removing a machine
+
+[Decision ZIB0033][removal] uses the removal mark that the space document specification defines.
+
+- **Recording.** A member sets `removed` in the machine's entry and deletes its known holder entries
+  from `files` in the same commit. Repeating the removal keeps the original timestamp. An attempt to
+  add the same machine identifier to the space fails.
+- **Sharing.** Stopping one share applies the mark to that space. Removing a machine in Settings
+  applies it to every space this instance holds where the machine is a member. The instance saves
+  those changes and forgets the local pairing, as the pairing specification describes.
+- **Syncing.** Members exchange the marks as ordinary updates. Before sending updates and before
+  importing them, a member checks that the peer still belongs to the space. On a live stream, the
+  same check applies to changes and cursors in both directions. A failed check ends the exchange or
+  live stream. Status counts only holders that are still members.
+
 ## Platforms
 
 - **Linux.** The instance syncs whenever it runs, and can run without a window as a background
@@ -197,3 +212,4 @@ machine has nothing to sync, so it has no sync state and the icon leaves it out.
 
 [cbor]: https://www.rfc-editor.org/rfc/rfc8949
 [iroh]: https://www.iroh.computer/
+[removal]: ../decisions/ZIB0033-manage-synchronized-machines.md

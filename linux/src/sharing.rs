@@ -1,6 +1,4 @@
-//! Sharing spaces with the machines this one paired with, and moving notes between spaces, as
-//! decision ZIB0016 describes. To stop sharing with a machine, the owner moves the notes to a new
-//! space and shares that one with the machines to keep.
+//! Sharing spaces with paired machines and moving notes between spaces.
 
 use std::sync::Arc;
 
@@ -11,10 +9,6 @@ use zib_core::Id;
 use crate::app::core;
 use crate::state::State;
 use crate::window::Window;
-
-/// What the owner reads when a machine didn't answer an offer, which it hears again at the next
-/// sync.
-const WAITING: &str = "The space waits for the other machine, which didn't answer";
 
 /// A drop-down of the machine's spaces, with `current` picked.
 fn space_picker(spaces: &[(Id, String)], current: Option<Id>) -> gtk::DropDown {
@@ -104,8 +98,12 @@ fn fill_machines(list: &gtk::ListBox, window: &Window, state: Arc<State>, space:
                             async move { state.share_space(space, machine).await }
                         })
                         .await;
-                        if let Err(error) = shared {
-                            window.toast(&format!("{WAITING}: {error}"));
+                        match shared {
+                            Ok(true) => {}
+                            Ok(false) => window.toast("The offer will retry during sync"),
+                            Err(error) => {
+                                window.toast(&format!("Couldn't share the space: {error}"));
+                            }
                         }
                         fill_machines(&list, &window, state, space);
                     });

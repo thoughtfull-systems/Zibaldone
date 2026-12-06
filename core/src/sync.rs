@@ -167,7 +167,7 @@ where
         let _ = send(&mut writer, &Message::Error { reason: error.to_string() }).await;
         return Err(error);
     }
-    finish(&mut reader, &mut writer, space, machine, &version).await
+    finish(&mut reader, &mut writer, space, (machine, peer_key), &version).await
 }
 
 /// Answers an exchange on a stream another member opened, after its `hello` has arrived.
@@ -208,7 +208,7 @@ where
         return Err(error);
     }
     send(writer, &hello(&*space.lock().await)?).await?;
-    let exchanged = finish(reader, writer, &space, machine, &version).await?;
+    let exchanged = finish(reader, writer, &space, (machine, peer_key), &version).await?;
     Ok((space_id, exchanged))
 }
 
@@ -226,6 +226,10 @@ fn check_peer(space: &Space, space_id: Id, machine: Id, key: &MachineKey) -> Res
     if space.id()? != space_id {
         return Err(Error::Protocol(format!("expected space {}", space.id()?)));
     }
+    check_member(space, machine, key)
+}
+
+fn check_member(space: &Space, machine: Id, key: &MachineKey) -> Result<()> {
     if !is_member(space, machine, key) {
         return Err(Error::Protocol(format!("{machine} isn't a member of this space")));
     }
@@ -238,14 +242,21 @@ async fn finish<R, W>(
     reader: &mut R,
     writer: &mut W,
     space: &Mutex<Space>,
-    machine: Id,
+    peer: (Id, MachineKey),
     their_version: &[u8],
 ) -> Result<Exchanged>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let outgoing = space.lock().await.updates_since(their_version)?;
+    let (machine, key) = peer;
+    let outgoing = {
+        let space = space.lock().await;
+        if !space.is_blank() {
+            check_member(&space, machine, &key)?;
+        }
+        space.updates_since(their_version)?
+    };
     let sending = async {
         if let Some(updates) = outgoing {
             send(writer, &Message::Updates { updates }).await?;
@@ -265,6 +276,9 @@ where
     let (sent, received) = tokio::join!(sending, receiving);
     sent?;
     let mut space = space.lock().await;
+    if !space.is_blank() {
+        check_member(&space, machine, &key)?;
+    }
     for updates in received? {
         space.import_checked(&updates)?;
     }
@@ -315,7 +329,7 @@ pub enum LiveEvent {
 pub async fn live<S>(
     stream: S,
     space: &Mutex<Space>,
-    peer: Id,
+    peer: (Id, MachineKey),
     peer_version: &[u8],
     mut local: broadcast::Receiver<Vec<u8>>,
     mut cursors: broadcast::Receiver<(Id, Vec<Selection>)>,
@@ -324,19 +338,32 @@ pub async fn live<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let (peer, key) = peer;
     let (mut reader, mut writer) = tokio::io::split(stream);
     let _ = events.send(LiveEvent::Started { machine: peer }).await;
     let result = async {
-        if let Some(updates) = space.lock().await.updates_since(peer_version)? {
+        let catch_up = {
+            let space = space.lock().await;
+            check_member(&space, peer, &key)?;
+            space.updates_since(peer_version)?
+        };
+        if let Some(updates) = catch_up {
             send(&mut writer, &Message::Updates { updates }).await?;
         }
         loop {
             tokio::select! {
                 update = local.recv() => match update {
-                    Ok(updates) => send(&mut writer, &Message::Updates { updates }).await?,
+                    Ok(updates) => {
+                        check_member(&*space.lock().await, peer, &key)?;
+                        send(&mut writer, &Message::Updates { updates }).await?;
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Too many changes queued: send everything at once instead.
-                        let all = space.lock().await.updates_since(&VersionVector::new().encode())?;
+                        let all = {
+                            let space = space.lock().await;
+                            check_member(&space, peer, &key)?;
+                            space.updates_since(&VersionVector::new().encode())?
+                        };
                         if let Some(updates) = all {
                             send(&mut writer, &Message::Updates { updates }).await?;
                         }
@@ -348,6 +375,7 @@ where
                 },
                 cursor = cursors.recv() => match cursor {
                     Ok((note, selections)) => {
+                        check_member(&*space.lock().await, peer, &key)?;
                         send(&mut writer, &Message::Cursor { note, selections }).await?;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -358,10 +386,15 @@ where
                 },
                 message = frame::read::<_, Message>(&mut reader, MAX_FRAME) => match message? {
                     Some(Message::Updates { updates }) => {
-                        space.lock().await.import_checked(&updates)?;
+                        {
+                            let mut space = space.lock().await;
+                            check_member(&space, peer, &key)?;
+                            space.import_checked(&updates)?;
+                        }
                         let _ = events.send(LiveEvent::Changed { machine: peer }).await;
                     }
                     Some(Message::Cursor { selections, .. }) => {
+                        check_member(&*space.lock().await, peer, &key)?;
                         let _ = events.send(LiveEvent::Cursor { machine: peer, selections }).await;
                     }
                     Some(Message::Unwatch) | None => break Ok(()),
@@ -495,7 +528,7 @@ pub fn status(space: &Space, own_peers: &[u64], recorded: &BTreeMap<Id, Vec<u8>>
         if !entry.holders.contains_key(&me) {
             continue;
         }
-        if !entry.holders.keys().any(|holder| *holder != me) {
+        if !others.iter().any(|member| entry.holders.contains_key(&member.id)) {
             return SyncState::NotSynced;
         }
         let missing =
@@ -586,7 +619,7 @@ mod tests {
         let a = p.a.clone();
         let b_id = p.b.lock().await.machine();
         let session = tokio::spawn(async move {
-            live(one, &a, b_id, &version, local_rx, cursor_rx, events_tx).await
+            live(one, &a, (b_id, p.b_key), &version, local_rx, cursor_rx, events_tx).await
         });
         assert_eq!(events.recv().await, Some(LiveEvent::Started { machine: b_id }));
         // Half a frame, then nothing: the connection broke mid-message.
@@ -606,6 +639,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ends_live_sync_when_the_peer_is_removed() {
+        let p = pair();
+        let (b_id, version) = {
+            let b = p.b.lock().await;
+            (b.machine(), b.version())
+        };
+        let (one, mut two) = tokio::io::duplex(1 << 16);
+        let (local_tx, local_rx) = broadcast::channel(16);
+        let (_cursor_tx, cursor_rx) = broadcast::channel(4);
+        let (events_tx, mut events) = mpsc::channel(16);
+        let a = p.a.clone();
+        let session = tokio::spawn(async move {
+            live(one, &a, (b_id, p.b_key), &version, local_rx, cursor_rx, events_tx).await
+        });
+        assert_eq!(events.recv().await, Some(LiveEvent::Started { machine: b_id }));
+        let cursor = Message::Cursor { note: Id::generate(), selections: Vec::new() };
+        send(&mut two, &cursor).await.unwrap();
+        assert_eq!(
+            events.recv().await,
+            Some(LiveEvent::Cursor { machine: b_id, selections: Vec::new() })
+        );
+        let removal = {
+            let mut a = p.a.lock().await;
+            let before = a.version();
+            a.remove_machine(b_id).unwrap();
+            a.updates_since(&before).unwrap().unwrap()
+        };
+        local_tx.send(removal).unwrap();
+        assert_eq!(events.recv().await, Some(LiveEvent::Ended { machine: b_id }));
+        assert!(session.await.unwrap().is_err());
+        assert!(frame::read::<_, Message>(&mut two, MAX_FRAME).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn streams_live_changes() {
         let p = pair();
         let note = p.a.lock().await.create_note(schema::NOTE, "shared").unwrap();
@@ -622,10 +689,10 @@ mod tests {
         let b_id = p.b.lock().await.machine();
         let a_id = p.a.lock().await.machine();
         let a_session = tokio::spawn(async move {
-            live(one, &a, b_id, &version_b, a_rx, a_cursor_rx, a_events_tx).await
+            live(one, &a, (b_id, p.b_key), &version_b, a_rx, a_cursor_rx, a_events_tx).await
         });
         let b_session = tokio::spawn(async move {
-            live(two, &b, a_id, &version_a, b_rx, b_cursor_rx, b_events_tx).await
+            live(two, &b, (a_id, p.a_key), &version_a, b_rx, b_cursor_rx, b_events_tx).await
         });
         // Each side hears that the session started, then B catches up with A's note through it.
         assert_eq!(b_events.recv().await, Some(LiveEvent::Started { machine: a_id }));

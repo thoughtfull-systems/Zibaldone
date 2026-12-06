@@ -1,4 +1,4 @@
-//! The Settings screen starts with agent preferences and can grow other preference pages.
+//! The Settings screen for agent and synchronization preferences.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -100,6 +100,7 @@ pub fn show(window: &Window, state: Arc<State>) {
         let dialog = adw::PreferencesDialog::builder().title("Settings").build();
         let page = adw::PreferencesPage::builder()
             .icon_name("user-available-symbolic")
+            .name("agent")
             .title("Agent")
             .build();
         let group = adw::PreferencesGroup::builder()
@@ -154,10 +155,12 @@ pub fn show(window: &Window, state: Arc<State>) {
                 }
             });
         });
-        let (w, closing, entry) = (window.clone(), dialog.clone(), prompt.clone());
+        let (w, closing, entry) = (window.clone(), dialog.downgrade(), prompt.clone());
         open.connect_clicked(move |_| {
             if let Ok(id) = Id::parse(entry.text().trim()) {
-                closing.close();
+                if let Some(dialog) = closing.upgrade() {
+                    dialog.close();
+                }
                 w.open_uri(&format!("zib:note/{id}"));
             } else {
                 w.toast("Choose a prompt note first");
@@ -167,7 +170,7 @@ pub fn show(window: &Window, state: Arc<State>) {
             gtk::Button::builder().label("Save").halign(gtk::Align::End).margin_top(12).build();
         save.add_css_class("suggested-action");
         let saving = Rc::new(Cell::new(false));
-        let (w, closing) = (window.clone(), dialog.clone());
+        let (w, closing, saving_state) = (window.clone(), dialog.downgrade(), state.clone());
         save.connect_clicked(move |_| {
             if saving.replace(true) {
                 return;
@@ -188,11 +191,13 @@ pub fn show(window: &Window, state: Arc<State>) {
                 system_prompt_note: prompt_note,
             };
             let (state, w, closing, saving) =
-                (state.clone(), w.clone(), closing.clone(), saving.clone());
+                (saving_state.clone(), w.clone(), closing.clone(), saving.clone());
             glib::spawn_future_local(async move {
                 match core(async move { state.set_agent_settings(settings).await }).await {
                     Ok(()) => {
-                        closing.close();
+                        if let Some(dialog) = closing.upgrade() {
+                            dialog.close();
+                        }
                     }
                     Err(error) => w.toast(&format!("Couldn't save Settings: {error}")),
                 }
@@ -202,6 +207,7 @@ pub fn show(window: &Window, state: Arc<State>) {
         group.add(&save);
         page.add(&group);
         dialog.add(&page);
+        dialog.add(&crate::synchronization::page(&dialog, &window, state));
         dialog.present(Some(&window.gtk_window()));
     });
 }

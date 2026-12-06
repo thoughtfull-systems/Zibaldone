@@ -389,6 +389,17 @@ impl Store {
             .collect()
     }
 
+    /// Forgets a paired machine, which can then offer spaces only after pairing again.
+    pub fn remove_paired(&mut self, machine: Id) -> Result<()> {
+        if let Some(entry) = self.config.paired.remove(&machine)
+            && let Err(error) = self.save()
+        {
+            self.config.paired.insert(machine, entry);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Records a space that arrived through pairing, with the pet name its owner gave it.
     pub fn add_space(&mut self, space: &Space, name: &str) -> Result<()> {
         self.config.spaces.insert(space.id()?, SpaceEntry { name: name.to_owned(), hidden: false });

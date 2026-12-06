@@ -30,6 +30,7 @@ use crate::derive;
 mod agent;
 mod clipboard;
 pub(crate) mod searches;
+pub(crate) mod synchronization;
 mod tasks;
 mod web_clip;
 
@@ -1225,28 +1226,41 @@ impl State {
 
     /// Adds the other machine to the spaces this one shared, and receives the spaces it shared.
     async fn finish_pairing(&self, paired: Paired, address: Option<Address>, shared: Vec<Id>) {
-        // A paired machine can offer this one spaces later, as decision ZIB0016 describes.
-        if let Err(error) = self.store.lock().await.add_paired(&paired.peer) {
-            self.send_ui(UiEvent::Notice(format!(
-                "Couldn't remember {}: {error}",
-                paired.peer.name
-            )));
-        }
         let address = address.unwrap_or(Address { key: paired.peer.key, hints: Vec::new() });
         let shared = if shared.is_empty() { self.last_shared() } else { shared };
-        for space_id in &shared {
-            if let Ok(space) = self.space(*space_id).await {
-                let added = space.lock().await.add_machine(
-                    paired.peer.machine,
-                    paired.peer.key,
-                    &paired.peer.name,
-                    paired.peer.policy,
-                );
-                if added.is_ok() {
-                    self.mark_dirty(*space_id);
-                    let _ = self.node.sync(&space, &address).await;
+        let mut added = Vec::new();
+        {
+            // Record pairing and its shares together before removal can take the store lock.
+            let mut store = self.store.lock().await;
+            if let Err(error) = store.add_paired(&paired.peer) {
+                self.send_ui(UiEvent::Notice(format!(
+                    "Couldn't remember {}: {error}",
+                    paired.peer.name
+                )));
+            }
+            for space_id in shared {
+                if let Ok(space) = self.space(space_id).await {
+                    let result = space.lock().await.add_machine(
+                        paired.peer.machine,
+                        paired.peer.key,
+                        &paired.peer.name,
+                        paired.peer.policy,
+                    );
+                    match result {
+                        Ok(()) => {
+                            self.mark_dirty(space_id);
+                            added.push(space);
+                        }
+                        Err(error) => self.send_ui(UiEvent::Notice(format!(
+                            "Couldn't share a space with {}: {error}",
+                            paired.peer.name
+                        ))),
+                    }
                 }
             }
+        }
+        for space in added {
+            let _ = self.node.sync(&space, &address).await;
         }
         for space_id in &paired.received {
             let suggested = paired.names.get(space_id).cloned();
@@ -1259,33 +1273,6 @@ impl State {
             }
         }
         self.send_ui(UiEvent::Notice(format!("Paired with {}", paired.peer.name)));
-    }
-
-    /// The machines this one paired with, and whether each is a member of `space`.
-    pub async fn sharing(&self, space_id: Id) -> Result<Vec<(Party, bool)>> {
-        let space = self.space(space_id).await?;
-        let members: HashSet<Id> = space.lock().await.members().into_iter().map(|m| m.id).collect();
-        let paired = self.store.lock().await.paired();
-        Ok(paired
-            .into_iter()
-            .map(|p| {
-                let member = members.contains(&p.machine);
-                (p, member)
-            })
-            .collect())
-    }
-
-    /// Shares a space with a paired machine: adds it to the space's members and offers it the
-    /// space, as decision ZIB0016 describes.
-    pub async fn share_space(&self, space_id: Id, machine: Id) -> Result<()> {
-        let party = self.store.lock().await.paired().into_iter().find(|p| p.machine == machine);
-        let party = party.ok_or_else(|| Error::NotFound(format!("paired machine {machine}")))?;
-        let space = self.space(space_id).await?;
-        space.lock().await.add_machine(party.machine, party.key, &party.name, party.policy)?;
-        self.mark_dirty(space_id);
-        self.save_dirty().await;
-        let name = self.store.lock().await.config.spaces.get(&space_id).map(|e| e.name.clone());
-        self.node.offer(space_id, name, &Address { key: party.key, hints: Vec::new() }).await
     }
 
     /// Moves a note to another space with its files, as decision ZIB0005 describes moving one.
@@ -1555,7 +1542,9 @@ impl State {
                 // The store before the space, as everywhere else, or two tasks could each hold
                 // one and wait for the other forever.
                 let store = self.store.lock().await;
-                let _ = store.save_space(&*space.lock().await);
+                if store.save_space(&*space.lock().await).is_err() {
+                    self.mark_dirty(id);
+                }
             }
         }
     }

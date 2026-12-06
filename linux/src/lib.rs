@@ -16,6 +16,7 @@ pub mod sharing;
 pub mod state;
 pub mod status;
 mod style;
+mod synchronization;
 pub mod tables;
 #[cfg(test)]
 mod test_support;

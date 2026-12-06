@@ -126,6 +126,13 @@ a quick response (QR) code.
   and sends `error` if not. Otherwise it marks the invite used, adds the machine to the space's
   `machines` in one commit, replies `joined`, with `space`, and syncs the space with it.
 
+## Forgetting a pairing
+
+When the owner removes a machine in Settings, the instance deletes its entry from the local list of
+paired machines after saving removals from its spaces. The machine needs a new pairing to offer
+spaces to this instance again. The removal marks on the affected spaces require a new machine
+identity, as the sync specification describes.
+
 ## Platforms
 
 - **Linux.** Every pairing method works.
