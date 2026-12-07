@@ -303,5 +303,26 @@ note's modification metadata under the existing edit throttling rules.
 The note keeps its identifier, body, fields, and settings. Readers resolve links to archived notes
 as usual. Moving an archived note between spaces carries its archive state.
 
+## Backlink disclosure on the desktop
+
+The desktop shows a backlink disclosure after the note body. It opens the previews in the same
+scrolling view as the note. An existing positive `linux.backlinks-height` value opens the disclosure
+when the note loads. The desktop keeps that value for compatibility and doesn't write a new height.
+
+Backlink previews use the target title for a link without a custom label.
+
+## Editor column width
+
+The desktop editor gives the writing area 60% of the window width when space permits. The column
+uses the available width when a side pane or media view reduces that space.
+
+## Desktop note actions
+
+The note menu groups note actions and places the print commands in a submenu. File notes have an
+external open action in the note menu. The Spaces menu imports files as separate notes.
+
+Consecutive shaded lines in a code block share a background. The editor keeps the usual spacing
+between the block and the text that follows.
+
 [blake3]: https://github.com/BLAKE3-team/BLAKE3
 [late-occurrences]: recurring-tasks.md#late-arrivals-for-a-deleted-series

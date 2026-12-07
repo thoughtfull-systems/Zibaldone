@@ -69,6 +69,19 @@ impl Space {
         self.write_saved_search(expected.id, &expected.name, definition, fields)
     }
 
+    /// Deletes the search if it still holds the value the caller read.
+    pub fn delete_saved_search(&mut self, expected: &SavedSearch) -> Result<()> {
+        let map = self.doc().get_map(SEARCHES);
+        let key = expected.id.to_string();
+        let Some(current) = map.get(&key) else { return Ok(()) };
+        if current.get_deep_value() != expected.original {
+            return Err(Error::Space("Saved search changed. Reopen it before deleting".into()));
+        }
+        map.delete(&key)?;
+        self.commit();
+        Ok(())
+    }
+
     fn write_saved_search(
         &mut self,
         id: Id,
@@ -141,5 +154,12 @@ mod tests {
         assert!(first.update_saved_search(&initial, &changed).is_err());
         let stored = first.saved_searches().pop().unwrap();
         assert!(stored.definition == changed || stored.definition.query == "compost");
+
+        assert!(first.delete_saved_search(&initial).is_err());
+        first.delete_saved_search(&stored).unwrap();
+        first.delete_saved_search(&stored).unwrap();
+        second.import_checked(&first.snapshot().unwrap()).unwrap();
+        assert!(first.saved_searches().is_empty());
+        assert!(second.saved_searches().is_empty());
     }
 }

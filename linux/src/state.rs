@@ -411,14 +411,6 @@ impl State {
         self.store.lock().await.config.search_sidebar
     }
 
-    pub(crate) async fn project_sidebar_width(&self) -> Option<u32> {
-        self.store.lock().await.config.project_sidebar_width
-    }
-
-    pub(crate) async fn set_project_sidebar_width(&self, width: u32) -> Result<()> {
-        self.store.lock().await.set_project_sidebar_width(width)
-    }
-
     pub(crate) async fn set_search_sidebar(
         &self,
         layout: zib_core::store::SidebarLayout,
@@ -624,6 +616,14 @@ impl State {
         space.lock().await.open_body(id)
     }
 
+    pub(crate) async fn body_for_editing(
+        &self,
+        space: Id,
+        note: Id,
+    ) -> Result<zib_core::editor::Body> {
+        self.space(space).await?.lock().await.body_for_editing(note)
+    }
+
     pub(crate) async fn spelling_dictionary(&self, space_id: Id, word: Option<&str>) -> Result<Id> {
         let space = self.space(space_id).await?;
         let mut space = space.lock().await;
@@ -650,26 +650,6 @@ impl State {
         let space = self.space(space).await.ok()?;
         let value = space.lock().await.setting(Some(note), BACKLINKS_HEIGHT).ok()??;
         i32::try_from(value.into_i64().ok()?).ok().filter(|height| *height > 0)
-    }
-
-    /// Keeps the height the owner gave a note's backlinks pane, or with `None` lets the pane fit
-    /// its notes again.
-    pub(crate) async fn set_backlinks_height(
-        &self,
-        space: Id,
-        note: Id,
-        height: Option<i32>,
-    ) -> Result<()> {
-        {
-            let space = self.space(space).await?;
-            let mut space = space.lock().await;
-            match height {
-                Some(height) => space.set_setting(Some(note), BACKLINKS_HEIGHT, i64::from(height)),
-                None => space.remove_setting(Some(note), BACKLINKS_HEIGHT),
-            }?;
-        }
-        self.changed_here(space);
-        Ok(())
     }
 
     pub(crate) async fn media_notes_visible(

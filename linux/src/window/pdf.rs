@@ -144,7 +144,7 @@ impl Window {
                     );
                     inner.media_pane.add_named(&reader.widget, Some("reader"));
                     inner.media_pane.set_visible_child_name("reader");
-                    if highlight.is_some() || !inner.project_pane.widget.is_visible() {
+                    if highlight.is_some() || !inner.editor_scroll.is_visible() {
                         reader.focus();
                     }
                     inner.pdf.replace(Some(reader));

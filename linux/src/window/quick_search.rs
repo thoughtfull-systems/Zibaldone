@@ -16,9 +16,10 @@ const LIMIT: usize = 20;
 
 impl Window {
     pub(super) fn open_quick_search(&self) {
+        self.close_search_popup();
         let inner = self.inner();
         if inner.quick_search.parent().is_none() {
-            inner.quick_search.set_parent(&inner.title);
+            inner.quick_search.set_parent(&inner.workspace.search_button);
         }
         inner.quick_search.popup();
     }

@@ -182,6 +182,10 @@ fn synchronization_settings_show_shares_and_confirm_machine_removal() {
     host.destroy();
 }
 
+fn work_ribbon(parent: &impl IsA<gtk::Widget>) -> gtk::Widget {
+    descendants(parent).into_iter().find(|widget| widget.has_css_class("zib-work-fields")).unwrap()
+}
+
 fn task_title(window: &Window, title: &str) -> Option<gtk::Entry> {
     descendants(&window.inner().work.widget)
         .into_iter()
@@ -324,146 +328,191 @@ fn image_notes_show_the_original_and_restore_their_own_sidebar() {
 }
 
 #[test]
-fn project_sidebar_splits_notes_and_restores_a_bounded_machine_width() {
+fn project_fields_notes_and_children_share_the_editor_scroll_area() {
     init_gtk();
     let runtime = crate::app::test_runtime();
     let root = tempfile::tempdir().unwrap();
-    let dirs = Dirs::under(root.path());
-    let state = runtime.block_on(State::for_test(dirs.clone())).unwrap();
-    let (space, project, ordinary, standalone) = runtime.block_on(async {
+    let state = runtime.block_on(State::for_test(Dirs::under(root.path()))).unwrap();
+    let (space, project, ordinary, task) = runtime.block_on(async {
         let space = state.spaces().await[0].0;
-        let body = format!("# Project design\n\n{}", "Design notes.\n\n".repeat(80));
-        let project = state.create_work(space, "project", &body, None).await.unwrap();
-        for (field, date) in [("due-on", "2026-11-30"), ("scheduled-on", "2026-11-20")] {
-            state
-                .set_work_field(space, project, field, Some(Value::Date(date.into())))
-                .await
-                .unwrap();
-        }
-        state.create_work(space, "project", "Subproject", Some(project)).await.unwrap();
-        state.create_work(space, "task", "Task", Some(project)).await.unwrap();
+        let body = concat!(
+            "# Workshop lighting\n\n",
+            "Install a diffused fixture over the bench. Check for shadows at the vise."
+        );
+        let project = state.create_work(space, "project", body, None).await.unwrap();
+        state
+            .set_work_field(space, project, "scheduled-on", Some(Value::Date("2027-01-09".into())))
+            .await
+            .unwrap();
+        state.create_work(space, "project", "Bench setup", Some(project)).await.unwrap();
+        let task = state
+            .create_work(
+                space,
+                "task",
+                "Measure the light throw\n\nCheck at both ends of the bench.",
+                Some(project),
+            )
+            .await
+            .unwrap();
+        state.create_work(space, "task", "Empty task\n\n", Some(project)).await.unwrap();
         let ordinary = state.create_note(space, "Ordinary").await.unwrap();
-        let standalone = state.create_work(space, "task", "Standalone", None).await.unwrap();
-        (space, project, ordinary, standalone)
+        (space, project, ordinary, task)
     });
     let app = adw::Application::builder()
-        .application_id("systems.thoughtfull.Zibaldone.ProjectPaneTest")
+        .application_id("systems.thoughtfull.Zibaldone.ProjectEditorTest")
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     app.register(None::<&gio::Cancellable>).unwrap();
     let window = Window::new(&app, state.clone());
-    window.inner().window.set_default_size(1800, 900);
-    present(&window.inner().window.clone().upcast());
-    let flush = |window: &Window| {
-        let done = Rc::new(Cell::new(false));
-        let (w, result) = (window.clone(), done.clone());
-        glib::spawn_future_local(async move {
-            w.finish_project_pane().await;
-            result.set(true);
-        });
-        until(|| done.get());
-    };
-    window.open_note(space, project);
-    until(|| task_title(&window, "Task").is_some());
-    flush(&window);
     let inner = window.inner();
-    let pane = &inner.project_pane;
-    assert_eq!(pane.content.margin_top(), pane.content.margin_start());
-    assert_eq!(pane.content.margin_bottom(), pane.content.margin_end());
-    assert_eq!(pane.content.margin_top(), pane.content.margin_bottom());
-    until(|| {
-        pane.scroll.width() >= 360
-            && (pane.scroll.width() - inner.backlinks.widget.width()).abs() <= 2
-    });
-    assert_eq!(inner.work.header.parent(), Some(pane.content.clone().upcast()));
-    assert_eq!(inner.work.widget.parent(), Some(pane.content.clone().upcast()));
-    assert!(!inner.work.widget.is_ancestor(&inner.editor_scroll));
-    assert_eq!(runtime.block_on(state.project_sidebar_width()), None);
-    assert_ne!(pane.scroll.vadjustment(), inner.editor_scroll.vadjustment());
-    inner.editor_scroll.vadjustment().set_value(100.0);
-    assert_eq!(pane.scroll.vadjustment().value(), 0.0);
-
-    let resize = |position| {
-        assert!(pane.widget.grab_focus());
-        pane.widget.set_position(position);
-        inner.widget.grab_focus();
-        flush(&window);
+    inner.window.set_default_size(1320, 760);
+    present(inner.window.upcast_ref());
+    window.open_note(space, project);
+    until(|| task_title(&window, "Measure the light throw").is_some());
+    until(|| inner.work.header.width() > 0);
+    let column = inner.widget.parent().unwrap();
+    let editor = inner.widget.compute_bounds(&column).unwrap();
+    let header = inner.work.header.compute_bounds(&column).unwrap();
+    let hierarchy = inner.work.widget.compute_bounds(&column).unwrap();
+    assert!(inner.work.header.is_ancestor(&inner.widget));
+    assert!(inner.work.widget.is_ancestor(&inner.editor_scroll));
+    assert!(header.y() > editor.y());
+    assert!(header.bottom_left().y() < editor.bottom_left().y());
+    assert!(editor.bottom_left().y() <= hierarchy.y());
+    let fits_window = || (inner.work.widget.width() - inner.window.width() * 3 / 5).abs() <= 2;
+    until(fits_window);
+    inner.window.set_default_size(1600, 760);
+    until(|| inner.window.width() >= 1600 && fits_window());
+    let ribbon = work_ribbon(&inner.work.header);
+    let complete = ribbon.first_child().and_downcast::<gtk::CheckButton>().unwrap();
+    assert!(complete.label().is_none());
+    let date_label = |ribbon: &gtk::Widget, field: &str| {
+        descendants(ribbon)
+            .into_iter()
+            .find(|widget| {
+                widget.has_css_class("zib-work-date")
+                    && widget.tooltip_text().is_some_and(|hint| hint.starts_with(field))
+            })
+            .and_then(|chip| {
+                descendants(&chip).into_iter().find_map(|child| child.downcast::<gtk::Label>().ok())
+            })
+            .unwrap()
+            .text()
     };
-    let available = pane.scroll.width() + inner.backlinks.widget.width();
-    resize(available - 640);
-    until(|| pane.scroll.width() == 640);
-    assert_eq!(runtime.block_on(state.project_sidebar_width()), Some(640));
-    resize(i32::MAX);
-    until(|| pane.scroll.width() == 360);
-    assert!(pane.scroll.is_visible());
-    let row = task_row(&window, "Task").unwrap();
-    let grid = row.first_child().unwrap().downcast::<gtk::Grid>().unwrap();
-    let controls = grid.child_at(1, 1).unwrap().last_child().unwrap();
-    let first = controls.first_child().unwrap().compute_bounds(&controls).unwrap();
-    for child in std::iter::successors(
-        controls.first_child().unwrap().next_sibling(),
-        WidgetExt::next_sibling,
-    ) {
-        let bounds = child.compute_bounds(&controls).unwrap();
-        assert!((bounds.y() - first.y()).abs() <= 1.0, "task controls must stay on one line");
-    }
-    let bounds = controls.compute_bounds(&pane.scroll).unwrap();
-    assert!(bounds.x() + bounds.width() <= 361.0, "task controls must fit in the sidebar");
-    resize(0);
-    until(|| pane.scroll.width() >= 360 && inner.backlinks.widget.width() >= 280);
-    assert!(pane.scroll.width() <= available * 7 / 10);
-    assert!(pane.scroll.is_visible());
-    resize(available - 640);
+    assert_eq!(date_label(&ribbon, "Scheduled date"), "2027-01-09");
+    assert_eq!(date_label(&ribbon, "Due date"), "—");
+
+    click_work_title(&work_title_button(&window, "Measure the light throw"), 1);
+    let drawer = &inner.work.drawer;
+    until(|| drawer.revealer.is_child_revealed() && drawer.editor.is_focus());
+    assert_eq!(inner.editor.borrow().as_ref().unwrap().note, project);
+    assert!(drawer.revealer.is_ancestor(&inner.work.widget));
+    let row = task_row(&window, "Measure the light throw").unwrap();
+    assert_eq!(row.next_sibling().as_ref(), Some(drawer.revealer.upcast_ref()));
+    let action = descendants(&drawer.revealer)
+        .into_iter()
+        .find(|widget| widget.tooltip_text().as_deref() == Some("Close task editor"))
+        .unwrap();
+    let bounds = action.compute_bounds(&drawer.editor).unwrap();
+    let title = drawer.editor.cursor_rectangle();
+    assert!(f64::from(title.y()) < f64::from(bounds.bottom_right().y()));
+    assert!(f64::from(title.y() + title.height()) > f64::from(bounds.y()));
+    assert!(f64::from(title.x()) < f64::from(bounds.x()));
+
+    let controllers = drawer.editor.observe_controllers();
+    let motion = (0..controllers.n_items())
+        .find_map(|index| controllers.item(index).and_downcast::<gtk::EventControllerMotion>())
+        .unwrap();
+    let cursor_at = |x: f64, y: f64| {
+        motion.emit_by_name::<()>("motion", &[&x, &y]);
+        drawer.editor.cursor().and_then(|cursor| cursor.name()).unwrap()
+    };
+    let center = bounds.center();
+    assert_eq!(cursor_at(f64::from(center.x()), f64::from(center.y())), "pointer");
+    assert_eq!(cursor_at(f64::from(title.x()) + 2.0, f64::from(title.y()) + 2.0), "text");
+
+    let ribbon = work_ribbon(&drawer.revealer);
+    assert_eq!(date_label(&ribbon, "Scheduled date"), "(2027-01-09)");
+    assert_eq!(date_label(&ribbon, "Due date"), "—");
+    let chip = descendants(&ribbon)
+        .into_iter()
+        .find(|widget| widget.has_css_class("zib-work-date"))
+        .unwrap();
+    let center = chip.compute_bounds(&drawer.editor).unwrap().center();
+    assert_eq!(cursor_at(f64::from(center.x()), f64::from(center.y())), "pointer");
+    assert!(!descendants(&drawer.revealer).iter().any(|widget| {
+        widget.is_visible()
+            && widget
+                .downcast_ref::<gtk::Label>()
+                .is_some_and(|label| label.text() == "Workshop lighting")
+    }));
+    assert!(descendants(&drawer.revealer).iter().any(|widget| {
+        widget.is_visible() && widget.tooltip_text().as_deref() == Some("Move…")
+    }));
+    editor_keys(&drawer.editor).emit_by_name::<bool>(
+        "key-pressed",
+        &[&gdk::Key::End, &0u32, &gdk::ModifierType::CONTROL_MASK],
+    );
+    input(&drawer.editor).emit_by_name::<()>("commit", &[&" Compare readings."]);
+    click_work_title(&work_title_button(&window, "Measure the light throw"), 1);
+    until(|| !drawer.revealer.is_child_revealed());
+    until(|| {
+        runtime.block_on(state.note(space, task)).unwrap().body.ends_with("Compare readings.")
+    });
+    click_work_title(&work_title_button(&window, "Empty task"), 1);
+    let hint = || {
+        descendants(&drawer.revealer).into_iter().find_map(|child| {
+            child.downcast::<gtk::Button>().ok().filter(|button| {
+                button.is_mapped() && button.label().as_deref() == Some("Add task notes…")
+            })
+        })
+    };
+    until(|| drawer.revealer.is_child_revealed() && hint().is_some());
+    let hint = hint().unwrap();
+    let bounds = hint.compute_bounds(&drawer.editor).unwrap();
+    let hit = drawer
+        .editor
+        .pick(
+            f64::from(bounds.bottom_right().x()) - 8.0,
+            f64::from(bounds.center().y()),
+            gtk::PickFlags::DEFAULT,
+        )
+        .unwrap();
+    assert!(hit == hint || hit.is_ancestor(&hint));
+    hint.emit_clicked();
+    assert_eq!(drawer.editor.text().as_deref(), Some("Empty task\n"));
+    input(&drawer.editor).emit_by_name::<()>("commit", &[&"First line"]);
+    assert_eq!(drawer.editor.text().as_deref(), Some("Empty task\nFirst line"));
+
+    click_work_title(&work_title_button(&window, "Bench setup"), 1);
+    until(|| inner.widget.text().as_deref() == Some("Bench setup"));
+    let parent = || {
+        descendants(&inner.workspace.breadcrumb)
+            .into_iter()
+            .filter_map(|child| child.downcast::<gtk::Button>().ok())
+            .find(|button| button.tooltip_text().as_deref() == Some("Workshop lighting"))
+    };
+    until(|| parent().is_some());
+    parent().unwrap().emit_clicked();
+    until(|| task_title(&window, "Measure the light throw").is_some());
+
+    window.open_note_direct(space, task);
+    until(|| inner.work.header.is_mapped() && inner.workspace.breadcrumb.is_visible());
+    assert!(
+        descendants(&inner.workspace.breadcrumb)
+            .iter()
+            .any(|widget| { widget.tooltip_text().as_deref() == Some("Workshop lighting") })
+    );
+    assert!(descendants(&inner.work.header).iter().any(|widget| {
+        widget.tooltip_text().as_deref() == Some("Open parent · Workshop lighting")
+    }));
 
     window.open_note(space, ordinary);
     until(|| inner.widget.text().as_deref() == Some("Ordinary"));
-    assert!(!pane.scroll.is_visible());
-    window.open_note(space, standalone);
-    until(|| {
-        inner.work.widget.is_visible() && inner.widget.text().as_deref() == Some("Standalone")
-    });
-    until(|| pane.scroll.is_mapped() && pane.scroll.width() == 640);
-    assert_eq!(inner.work.header.parent(), Some(pane.content.clone().upcast()));
-    assert_eq!(inner.work.widget.parent(), Some(pane.content.clone().upcast()));
-    window.open_note(space, project);
-    until(|| pane.scroll.is_mapped() && pane.scroll.width() == 640);
-    window.inner().window.close();
-    flush(&window);
-    window.inner().window.destroy();
-    let reopened = runtime.block_on(State::for_test(dirs)).unwrap();
-    let next = Window::new(&app, reopened.clone());
-    next.inner().window.set_default_size(1800, 900);
-    present(&next.inner().window.clone().upcast());
-    next.open_note(space, project);
-    until(|| {
-        next.inner().project_pane.scroll.is_mapped()
-            && next.inner().project_pane.scroll.width() == 640
-    });
-    assert_eq!(runtime.block_on(reopened.project_sidebar_width()), Some(640));
-    next.inner().window.destroy();
-    runtime.block_on(reopened.set_project_sidebar_width(320)).unwrap();
-    runtime
-        .block_on(reopened.set_work_status(space, project, Some("waiting".into()), "Reply".into()))
-        .unwrap();
-    let narrow = Window::new(&app, reopened.clone());
-    narrow.inner().window.set_default_size(1800, 900);
-    present(&narrow.inner().window.clone().upcast());
-    narrow.open_note(space, project);
-    until(|| narrow.inner().project_pane.scroll.is_mapped());
-    flush(&narrow);
-    let pane = &narrow.inner().project_pane;
-    let waiting_entry = || {
-        descendants(&narrow.inner().work.header)
-            .into_iter()
-            .find_map(|child| child.downcast::<gtk::Entry>().ok())
-    };
-    until(|| pane.scroll.width() == 360 && waiting_entry().is_some_and(|entry| entry.width() > 0));
-    let reason = waiting_entry().unwrap();
-    assert_eq!(reason.text(), "Reply");
-    let reason = reason.compute_bounds(&pane.scroll).unwrap();
-    assert!(reason.x() + reason.width() <= 361.0);
-    assert_eq!(runtime.block_on(reopened.project_sidebar_width()), Some(320));
-    narrow.inner().window.destroy();
+    assert!(!inner.workspace.breadcrumb.is_visible());
+    assert!(!inner.work.header.is_visible());
+    assert!(!inner.work.widget.is_visible());
+    inner.window.close();
 }
 
 #[test]
@@ -492,7 +541,7 @@ fn inline_additions_keep_focus_drafts_and_project_context() {
             .find(|entry| entry.placeholder_text().as_deref() == Some(placeholder))
     };
     until(|| work_button(&window, "Add a task").is_some());
-    assert!(show_completed_checks(&window.inner().work.header).is_empty());
+    assert!(show_completed_checks(&window.inner().work.filters).is_empty());
     assert!(addition("New task").is_none() && addition("New subproject").is_none());
     assert!(descendants(&window.inner().work.widget).iter().all(|widget| {
         widget
@@ -509,7 +558,7 @@ fn inline_additions_keep_focus_drafts_and_project_context() {
     entry.set_text("First task");
     entry.emit_activate();
     until(|| task_title(&window, "First task").is_some() && entry.text().is_empty());
-    assert_eq!(show_completed_checks(&window.inner().work.header).len(), 1);
+    assert_eq!(show_completed_checks(&window.inner().work.filters).len(), 1);
     assert_eq!(entry, addition("New task").unwrap());
     entry.set_text("Second task");
     entry.emit_by_name::<()>("activate", &[]);
@@ -590,15 +639,37 @@ fn inline_additions_keep_focus_drafts_and_project_context() {
     }
     window.space_changed(space);
     until(|| window.inner().work.tree.borrow().children(project).is_empty());
-    assert!(show_completed_checks(&window.inner().work.header).is_empty());
+    assert!(show_completed_checks(&window.inner().work.filters).is_empty());
     assert!(work_button(&window, "Add a task").is_some());
     assert!(work_button(&window, "Add a subproject").is_some());
     assert!(addition("New task").is_none() && addition("New subproject").is_none());
     for (action, kind) in [("win.new-project", "project"), ("win.new-task", "task")] {
         WidgetExt::activate_action(&window.inner().window, action, None).unwrap();
+        if kind == "project" {
+            until(|| window.inner().window.visible_dialog().is_some());
+            let dialog =
+                window.inner().window.visible_dialog().and_downcast::<adw::AlertDialog>().unwrap();
+            let name = descendants(&dialog)
+                .into_iter()
+                .find_map(|widget| widget.downcast::<gtk::Entry>().ok())
+                .unwrap();
+            name.set_text("New project");
+            let create = descendants(&dialog)
+                .into_iter()
+                .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
+                .find(|button| button.label().as_deref() == Some("Create project"))
+                .unwrap();
+            create.emit_clicked();
+        }
         until(|| {
             window.inner().editor.borrow().as_ref().is_some_and(|e| e.type_name == kind)
-                && window.inner().widget.text().as_deref() == Some("")
+                && window.inner().widget.text().is_some_and(|text| {
+                    if kind == "project" {
+                        text.starts_with("# New project")
+                    } else {
+                        text.is_empty()
+                    }
+                })
                 && window.inner().widget.is_focus()
         });
         assert!(window.inner().window.visible_dialog().is_none());
@@ -778,7 +849,7 @@ fn check_work_column_alignment(window: &Window, row: &gtk::Widget) {
     let title = button.first_child().unwrap();
     let indicator = check.first_child().unwrap();
     let work = &window.inner().work.widget;
-    let filter = show_completed_checks(&window.inner().work.header).pop().unwrap();
+    let filter = show_completed_checks(&window.inner().work.filters).pop().unwrap();
     let filter_label = filter.last_child().unwrap();
     let geometry = |button: &gtk::Widget, label: &gtk::Widget| {
         let indicator = button.first_child().unwrap().compute_bounds(work).unwrap();
@@ -870,6 +941,7 @@ fn results_show_type_details_breadcrumbs_and_all_passages_and_edit_the_correct_s
     present(&window.inner().window.clone().upcast());
     window.open_note(space, project);
     until(|| task_title(&window, "Task").is_some());
+    window.inner().sidebar_split.set_show_sidebar(true);
     window.inner().search.buffer().set_text("needle");
     until(|| window.inner().rows.borrow().len() == 3);
     let result = |id| {
@@ -972,6 +1044,8 @@ fn search_sidebar_resizes_collapses_and_restores_machine_layout() {
     };
     flush(&window);
     let pane = &window.inner().sidebar_split;
+    assert!(!pane.shows_sidebar());
+    pane.set_show_sidebar(true);
     let sidebar = pane.widget.start_child().unwrap();
     let content = pane.widget.end_child().unwrap();
     let sidebar_min = sidebar.measure(gtk::Orientation::Horizontal, -1).0;
@@ -1020,9 +1094,10 @@ fn search_sidebar_resizes_collapses_and_restores_machine_layout() {
     flush(&next);
     next.inner().window.destroy();
     let pending = Window::new(&app, next.inner().state.clone());
+    assert!(!pending.inner().sidebar_split.shows_sidebar());
     pending.toggle_search();
     flush(&pending);
-    assert!(!pending.inner().sidebar_split.shows_sidebar());
+    assert!(pending.inner().sidebar_split.shows_sidebar());
     assert_eq!(pending.inner().sidebar_split.widget.position(), 480);
     flush(&pending);
     pending.inner().window.destroy();
@@ -1076,6 +1151,7 @@ fn task_rows_and_results_share_completion_and_inherited_due_emphasis() {
     app.register(None::<&gio::Cancellable>).unwrap();
     let window = Window::new(&app, state.clone());
     present(&window.inner().window.clone().upcast());
+    window.inner().sidebar_split.set_show_sidebar(true);
     window.inner().search.buffer().set_text("@type=task");
     window.open_note(space, completed);
     until(|| window.inner().rows.borrow().len() == 4 && task_row(&window, "Completed").is_some());
@@ -1322,6 +1398,20 @@ fn menu_item(popup: &gtk::Popover, label: &str) -> Option<gtk::Widget> {
     })
 }
 
+fn has_action_label(menu: &gtk::MenuButton, label: &str) -> bool {
+    fn contains(model: &gio::MenuModel, label: &str) -> bool {
+        (0..model.n_items()).any(|i| {
+            model.item_attribute_value(i, "label", None).is_some_and(|v| v.str() == Some(label))
+                || ["section", "submenu"]
+                    .into_iter()
+                    .filter_map(|key| model.item_link(i, key))
+                    .any(|nested| contains(&nested, label))
+        })
+    }
+
+    menu.menu_model().is_some_and(|model| contains(&model, label))
+}
+
 fn menu_labels(popup: &gtk::Popover) -> Vec<String> {
     let model = popup.downcast_ref::<gtk::PopoverMenu>().unwrap().menu_model().unwrap();
     (0..model.n_items())
@@ -1362,16 +1452,16 @@ fn work_expanders_close_when_completed_children_are_hidden() {
     until(|| branches.iter().all(|(_, parent, _)| task_row(&window, parent).is_some()));
 
     let inner = window.inner();
-    let filter = || show_completed_checks(&inner.work.header).pop().unwrap();
+    let filter = || show_completed_checks(&inner.work.filters).pop().unwrap();
     let heading = inner.work.widget.first_child().and_downcast::<gtk::Label>().unwrap();
     assert_eq!(heading.text(), "Subprojects");
     let checkbox = filter();
     until(|| heading.width() > 0 && checkbox.width() > 0);
-    let content = &inner.project_pane.content;
-    let heading = heading.compute_bounds(content).unwrap();
-    let checkbox = checkbox.compute_bounds(content).unwrap();
+    let content = inner.widget.parent().unwrap();
+    let heading = heading.compute_bounds(&content).unwrap();
+    let checkbox = checkbox.compute_bounds(&content).unwrap();
     assert!((heading.x() + heading.width() - checkbox.x() - checkbox.width()).abs() < 1.0);
-    assert!((0.0..=8.5).contains(&(heading.y() - checkbox.y() - checkbox.height())));
+    assert!(heading.y() >= checkbox.bottom_left().y());
 
     let expander = |title| {
         task_row(&window, title)
@@ -1500,7 +1590,7 @@ fn subproject_titles_reorder_nest_expand_and_complete() {
     task_check.set_active(true);
     until(|| task_row(&window, "Task").is_none());
     assert!(show_completed_checks(&window.inner().work.widget).is_empty());
-    let filters = show_completed_checks(&window.inner().work.header);
+    let filters = show_completed_checks(&window.inner().work.filters);
     assert_eq!(filters.len(), 1);
     filters[0].set_active(true);
     until(|| subproject_row(&window, "Charlie").is_some() && task_row(&window, "Task").is_some());
@@ -1702,7 +1792,8 @@ fn show_completed_is_saved_per_work_note_and_restored_after_restart() {
     app.register(None::<&gio::Cancellable>).unwrap();
     let window = Window::new(&app, state.clone());
     present(&window.inner().window.clone().upcast());
-    let check = |window: &Window| show_completed_checks(&window.inner().work.header).pop().unwrap();
+    let check =
+        |window: &Window| show_completed_checks(&window.inner().work.filters).pop().unwrap();
     let open = |window: &Window, note, suffix| {
         window.open_note(space, note);
         until(|| task_title(window, &format!("Active {suffix}")).is_some());
@@ -1738,10 +1829,13 @@ fn show_completed_is_saved_per_work_note_and_restored_after_restart() {
     open(&window, standalone, "C");
     assert!(!check(&window).is_active());
     let inner = window.inner();
-    assert!(inner.project_pane.scroll.is_visible());
-    assert!(inner.work.widget.is_ancestor(&inner.project_pane.scroll));
+    assert!(inner.editor_scroll.is_visible());
+    assert!(inner.work.widget.is_ancestor(&inner.editor_scroll));
     assert!(descendants(&inner.work.widget).iter().any(|widget| {
         widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == "Subtasks")
+    }));
+    assert!(!descendants(&inner.work.widget).iter().any(|widget| {
+        widget.downcast_ref::<gtk::Label>().is_some_and(|label| label.text() == "Subprojects")
     }));
     check(&window).set_active(true);
     // Navigation mustn't redirect a pending setting write into the newly opened note.
@@ -1763,45 +1857,16 @@ fn show_completed_is_saved_per_work_note_and_restored_after_restart() {
             .iter()
             .all(|widget| { widget.tooltip_text().as_deref() != Some("Task actions") })
     );
-    let grid = header.first_child().and_downcast::<gtk::Grid>().unwrap();
-    for (row, name) in
-        (0..).zip(["Completed", "Status", "Scheduled date", "Due date", "Parent", "Recurrence"])
-    {
-        let label = grid.child_at(0, row).and_downcast::<gtk::Label>().unwrap();
-        assert_eq!(label.text(), name);
-        assert!(label.xalign() > 0.99);
-        assert!(label.has_css_class("zib-work-field-name") && !label.has_css_class("caption"));
-        assert!(grid.child_at(1, row).is_some());
+    let dates = work_ribbon(header);
+    assert!(dates.has_css_class("zib-work-fields"));
+    for name in ["Scheduled date", "Due date"] {
+        assert!(descendants(&dates).iter().any(|widget| {
+            widget.has_css_class("zib-work-date")
+                && widget.tooltip_text().is_some_and(|tooltip| tooltip.starts_with(name))
+        }));
     }
-    let control_labels: Vec<_> = (1..=4)
-        .map(|row| {
-            descendants(&grid.child_at(1, row).unwrap())
-                .into_iter()
-                .find_map(|widget| widget.downcast::<gtk::Label>().ok())
-                .unwrap()
-        })
-        .collect();
-    until(|| control_labels.iter().all(|label| label.width() > 0));
-    let left = control_labels[0].compute_bounds(&grid).unwrap().x();
-    for label in control_labels {
-        assert!(!label.has_css_class("caption"));
-        assert!((label.compute_bounds(&grid).unwrap().x() - left).abs() < 1.0);
-        if let Some(button) =
-            label.ancestor(gtk::MenuButton::static_type()).and_downcast::<gtk::MenuButton>()
-        {
-            assert!(!button.has_css_class("flat"));
-            assert!(!button.has_css_class("zib-work-quiet"));
-            let padding = left - button.compute_bounds(&grid).unwrap().x();
-            assert!((padding - 8.0).abs() < 1.0);
-            let weight = label.pango_context().font_description().unwrap().weight();
-            assert_eq!(weight, gtk::pango::Weight::Bold);
-        }
-    }
-    let complete = grid
-        .child_at(1, 0)
-        .and_then(|cell| cell.first_child())
-        .and_downcast::<gtk::CheckButton>()
-        .unwrap();
+    let complete = dates.first_child().and_downcast::<gtk::CheckButton>().unwrap();
+    assert!(complete.label().is_none());
     complete.set_active(true);
     until(|| window.inner().work.tree.borrow().items[&standalone].completed());
     window.close_editor();
@@ -2196,7 +2261,7 @@ fn work_status_menus_override_inherit_and_complete_previous_waiting_values() {
     let status = window.inner().work.tree.borrow().status(subtask).unwrap();
     assert_eq!(status.waiting_for.as_deref(), Some("Alex reply"));
     entry.set_text("Final reply");
-    assert!(window.inner().search.grab_focus());
+    assert!(window.inner().widget.grab_focus());
     until(|| {
         window.inner().work.tree.borrow().status(subtask).is_some_and(|status| {
             status.source == project && status.waiting_for.as_deref() == Some("Final reply")
@@ -2286,12 +2351,14 @@ fn work_status_menus_override_inherit_and_complete_previous_waiting_values() {
             .resolved_status(project)
             .is_some_and(|status| status.value == "none")
     });
-    let metadata = window.inner().note_metadata.popover().unwrap();
+    let metadata = open_properties(&window);
     assert!(!descendants(&metadata).iter().any(|widget| {
         widget
             .downcast_ref::<gtk::Label>()
             .is_some_and(|label| matches!(label.text().as_str(), "none" | "None" | "status"))
     }));
+    metadata.close();
+    until(|| !metadata.is_mapped());
     let popup = task_status();
     assert!(menu_item(&popup, "Clear").is_none());
     popup.popdown();
@@ -2532,8 +2599,11 @@ fn deleting_work_cascades_from_task_menu_and_project_header_and_persists() {
     window.delete_note();
     respond("Delete this project?", "all subprojects and tasks", "delete");
     until(|| window.inner().editor.borrow().is_none());
-    assert!(!window.inner().back.borrow().iter().any(|(_, id)| [child, project].contains(id)));
-    assert!(!window.inner().forward.borrow().iter().any(|(_, id)| [child, project].contains(id)));
+    for history in [&window.inner().back, &window.inner().forward] {
+        assert!(!history.borrow().iter().any(|entry| {
+            matches!(entry, Location::Note(_, id) if [child, project].contains(id))
+        }));
+    }
     assert_eq!(
         state
             .search_shown(&[space], "@type=task", Sort::Title, 20)
@@ -2755,7 +2825,7 @@ fn default_editor_edits_the_shared_body_and_keeps_it_through_navigation_and_clos
     assert!(widget.ancestor(adw::ApplicationWindow::static_type()).is_some());
     input(widget).emit_by_name::<()>("commit", &[&"Typed "]);
     assert_eq!(widget.text().as_deref(), Some("Typed prefix\n[["));
-    assert_eq!(window.inner().title.title(), "Typed prefix");
+    assert_eq!(window.inner().window.title().as_deref(), Some("Typed prefix"));
     let text = widget.text().unwrap();
     widget.insert_link(text.len() - 2..text.len(), "[[", target);
     let expected = format!("Typed prefix\n[[{target}]]");
@@ -2763,9 +2833,9 @@ fn default_editor_edits_the_shared_body_and_keeps_it_through_navigation_and_clos
     assert_eq!(runtime.block_on(state.note(space, first)).unwrap().body, expected);
     let peer = Id::generate();
     window.live_event(space, first, LiveEvent::Started { machine: peer });
-    assert_eq!(window.inner().title.subtitle(), "Editing live");
+    assert_eq!(window.inner().workspace.editor_status.text(), "Editing live");
     window.live_event(space, first, LiveEvent::Ended { machine: peer });
-    assert_eq!(window.inner().title.subtitle(), "");
+    assert_eq!(window.inner().workspace.editor_status.text(), "Auto-save on");
     window.open_note(space, second);
     until(|| widget.text().as_deref() == Some("another note"));
     window.go(true);
@@ -2806,15 +2876,13 @@ fn archived_notes_keep_the_editor_and_appear_last_in_pickers() {
     let inner = window.inner();
     present(inner.window.upcast_ref());
     window.open_note(space, archived);
-    until(|| inner.archive.is_visible() && inner.rows.borrow().contains(&(space, archived)));
+    let has_label = |label| has_action_label(&inner.workspace.note_menu, label);
+    until(|| inner.archive.is_enabled() && inner.rows.borrow().contains(&(space, archived)));
     let font = |widget: &gtk::Widget| widget.pango_context().font_description().unwrap();
     let active_font = inner.widget.body_font().unwrap();
     let active_color = inner.widget.color();
-    inner.archive.emit_clicked();
-    until(|| {
-        inner.archive.label().as_deref() == Some("Restore")
-            && !inner.rows.borrow().contains(&(space, archived))
-    });
+    inner.archive.activate(None);
+    until(|| has_label("Restore") && !inner.rows.borrow().contains(&(space, archived)));
     assert_eq!(inner.widget.body_font(), Some(active_font.clone()));
     assert_eq!(inner.widget.color(), active_color);
     assert_eq!(inner.widget.text().as_deref(), Some("# Garden\n\nOld planting plans"));
@@ -2852,14 +2920,14 @@ fn archived_notes_keep_the_editor_and_appear_last_in_pickers() {
 
     assert_eq!(state.search("Garden", 1)[0].1.id, active);
     window.open_note(other, active);
-    until(|| inner.archive.label().as_deref() == Some("Archive") && inner.archive.is_visible());
+    until(|| has_label("Archive") && inner.archive.is_enabled());
     let picks = glib::MainContext::default().block_on(window.link_candidates("Garden".into()));
     assert!(picks.iter().any(|pick| matches!(pick, LinkPick::Note(note)
         if note.hit.id == archived && note.hit.archived)));
     window.open_note(space, archived);
-    until(|| inner.archive.label().as_deref() == Some("Restore"));
-    inner.archive.emit_clicked();
-    until(|| inner.archive.label().as_deref() == Some("Archive") && inner.archive.is_sensitive());
+    until(|| has_label("Restore"));
+    inner.archive.activate(None);
+    until(|| has_label("Archive") && inner.archive.is_enabled());
     assert_eq!(inner.widget.body_font(), Some(active_font));
     assert_eq!(inner.widget.color(), active_color);
     inner.search.buffer().set_text("");
@@ -2878,7 +2946,8 @@ fn quick_search_opens_the_result_selected_with_the_arrow_keys() {
     let (space, exact, longer) = runtime.block_on(async {
         let space = state.spaces().await[0].0;
         let exact = state.create_note(space, "# Garden").await.unwrap();
-        let longer = state.create_note(space, "# Garden plans").await.unwrap();
+        let longer =
+            state.create_note(space, &format!("# Garden plans\n\nSee [[{exact}]]")).await.unwrap();
         state.create_note(space, "# Groceries\n\nGarden supplies").await.unwrap();
         add_recurring_picker_task(&state, space).await;
         (space, exact, longer)
@@ -2904,7 +2973,7 @@ fn quick_search_opens_the_result_selected_with_the_arrow_keys() {
         &[&gdk::Key::o, &0u32, &gdk::ModifierType::CONTROL_MASK],
     ));
     let popup = &window.inner().quick_search;
-    assert_eq!(popup.parent().as_ref(), Some(window.inner().title.upcast_ref()));
+    assert_eq!(popup.parent().as_ref(), Some(window.inner().workspace.search_button.upcast_ref()));
     let widgets = descendants(popup);
     let entry =
         widgets.iter().find_map(|widget| widget.downcast_ref::<gtk::SearchEntry>()).unwrap();
@@ -2933,6 +3002,27 @@ fn quick_search_opens_the_result_selected_with_the_arrow_keys() {
     entry.emit_by_name::<()>("activate", &[]);
     until(|| window.inner().editor.borrow().as_ref().is_some_and(|editor| editor.note == longer));
     until(|| !popup.is_mapped());
+
+    let editor = &window.inner().widget;
+    assert!(editor.grab_focus());
+    let keys = editor_keys(editor);
+    assert!(keys.emit_by_name::<bool>(
+        "key-pressed",
+        &[&gdk::Key::End, &0u32, &gdk::ModifierType::CONTROL_MASK],
+    ));
+    assert!(keys.emit_by_name::<bool>(
+        "key-pressed",
+        &[&gdk::Key::Left, &0u32, &gdk::ModifierType::empty()],
+    ));
+    assert!(shortcuts.emit_by_name::<bool>(
+        "key-pressed",
+        &[&gdk::Key::o, &0u32, &gdk::ModifierType::CONTROL_MASK],
+    ));
+    until(|| window.inner().editor.borrow().as_ref().is_some_and(|editor| editor.note == exact));
+    assert!(!popup.is_mapped());
+    window.go(true);
+    until(|| window.inner().editor.borrow().as_ref().is_some_and(|editor| editor.note == longer));
+
     window.go(true);
     until(|| window.inner().editor.borrow().as_ref().is_some_and(|editor| editor.note == exact));
     window.close_editor();
@@ -3100,10 +3190,16 @@ fn space_dictionary_menu_opens_the_note_created_by_adding_a_word() {
     runtime.block_on(reopened.finish());
 }
 
-fn detail_values(details: &gtk::MenuButton) -> Vec<(String, gtk::Label)> {
-    let scroll =
-        details.popover().unwrap().child().unwrap().downcast::<gtk::ScrolledWindow>().unwrap();
-    assert!(scroll.measure(gtk::Orientation::Horizontal, -1).0 >= 420);
+fn open_properties(window: &Window) -> adw::Dialog {
+    gtk::prelude::WidgetExt::activate_action(&window.inner().window, "win.note-properties", None)
+        .unwrap();
+    until(|| window.inner().note_properties.borrow().as_ref().is_some_and(|d| d.is_mapped()));
+    window.inner().note_properties.borrow().as_ref().unwrap().clone()
+}
+
+fn detail_values(details: &adw::Dialog) -> Vec<(String, gtk::Label)> {
+    let page = details.child().and_downcast::<adw::ToolbarView>().unwrap();
+    let scroll = page.content().and_downcast::<gtk::ScrolledWindow>().unwrap();
     let viewport = scroll.child().unwrap().downcast::<gtk::Viewport>().unwrap();
     let rows = viewport.child().unwrap().downcast::<gtk::Grid>().unwrap();
     (0..)
@@ -3116,7 +3212,7 @@ fn detail_values(details: &gtk::MenuButton) -> Vec<(String, gtk::Label)> {
 }
 
 #[test]
-fn note_metadata_shows_the_note_id_and_populated_fields_without_selecting_them() {
+fn note_properties_shows_the_note_id_and_fields_in_a_dialog() {
     use zib_core::space::FileHash;
     use zib_core::web_clip::{Clip, Part};
 
@@ -3160,10 +3256,20 @@ fn note_metadata_shows_the_note_id_and_populated_fields_without_selecting_them()
     window.open_note(space, article);
     until(|| window.inner().widget.text().as_deref() == Some("# Article title\n\nArticle body"));
 
-    let details = &window.inner().note_metadata;
-    assert!(details.get_visible());
-    assert_eq!(details.label().as_deref(), Some("Note metadata"));
-    let values = detail_values(details);
+    present(window.inner().window.upcast_ref());
+    let menu = &window.inner().workspace.note_menu;
+    menu.popup();
+    let popover = menu.popover().unwrap();
+    until(|| popover.is_mapped());
+    assert!(has_action_label(menu, "Print with linked notes…"));
+    assert!(!has_action_label(menu, "Import files…"));
+    assert!(has_action_label(&window.inner().workspace.space_button, "Import files…"));
+    assert!(!has_action_label(menu, "Open file externally"));
+    assert!(menu_item(&popover, "Note properties").unwrap().activate());
+    until(|| window.inner().note_properties.borrow().is_some() && !popover.is_mapped());
+    let details = window.inner().note_properties.borrow().as_ref().unwrap().clone();
+    assert_eq!(details.title(), "Note properties");
+    let values = detail_values(&details);
     assert_eq!(
         values.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
         ["authors", "captured-at", "created-at", "id", "published-on", "updated-at", "url"],
@@ -3179,26 +3285,25 @@ fn note_metadata_shows_the_note_id_and_populated_fields_without_selecting_them()
     assert!(source.label().starts_with("<a href=\"https://example.org/article?a=1&amp;b=2\">"));
     assert_eq!(source.xalign().to_bits(), values[0].1.xalign().to_bits());
 
-    present(window.inner().window.upcast_ref());
-    details.popup();
-    let popover = details.popover().unwrap();
-    until(|| popover.is_mapped());
     assert!(values.iter().all(|(_, label)| label.selection_bounds().is_none()));
     let authors = &values[0].1;
     assert!(authors.grab_focus());
     authors.select_region(0, 4);
     assert_eq!(authors.selection_bounds(), Some((0, 4)));
-    details.popdown();
-    until(|| !popover.is_mapped());
-    details.popup();
-    until(|| popover.is_mapped());
-    assert!(values.iter().all(|(_, label)| label.selection_bounds().is_none()));
-    details.popdown();
+    details.close();
+    until(|| !details.is_mapped());
+    let details = open_properties(&window);
+    assert!(detail_values(&details).iter().all(|(_, label)| label.selection_bounds().is_none()));
 
     window.open_note(space, file);
     until(|| window.inner().widget.text().is_some_and(|body| body.starts_with("Example file")));
-    assert!(details.get_visible());
-    let values = detail_values(details);
+    until(|| window.inner().note_properties.borrow().is_none());
+    assert!(has_action_label(menu, "Open file externally"));
+    assert!(descendants(&window.inner().workspace.views).iter().all(|widget| {
+        widget.tooltip_text().is_none_or(|text| !text.starts_with("Open the file"))
+    }));
+    let details = open_properties(&window);
+    let values = detail_values(&details);
     assert_eq!(values.len(), 3);
     assert_eq!(values[0].0, "created-at");
     assert_eq!(values[1].0, "id");
@@ -3212,16 +3317,17 @@ fn note_metadata_shows_the_note_id_and_populated_fields_without_selecting_them()
     for name in ["text", "thumbnail"] {
         fields.push((name.into(), Value::File(FileHash::of(bytes))));
     }
-    window.show_note_metadata(fields);
+    window.update_note_properties(fields);
     assert_eq!(
-        detail_values(details).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
+        detail_values(&details).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(),
         ["created-at", "id", "updated-at"]
     );
 
     window.open_note(space, other);
     until(|| window.inner().widget.text().as_deref() == Some("Other note"));
-    assert!(details.get_visible());
-    let values = detail_values(details);
+    until(|| window.inner().note_properties.borrow().is_none());
+    let details = open_properties(&window);
+    let values = detail_values(&details);
     assert_eq!(values.len(), 3);
     assert_eq!(values[1].0, "id");
     assert_eq!(values[1].1.text(), other.to_string());
@@ -3229,8 +3335,10 @@ fn note_metadata_shows_the_note_id_and_populated_fields_without_selecting_them()
     let metadata = runtime.block_on(state.note(space, other)).unwrap().meta;
     assert_eq!(values[0].1.text(), field_text(&Value::Timestamp(metadata.created_at)));
     assert_eq!(values[2].1.text(), field_text(&Value::Timestamp(metadata.updated_at)));
+    details.close();
+    until(|| !details.is_mapped());
     let search = &window.inner().search;
-    search.grab_focus();
+    window.open_search(false);
     for name in ["created-at", "updated-at"] {
         search.buffer().set_text(&format!("@{}", &name[..3]));
         search.buffer().place_cursor(&search.buffer().end_iter());
@@ -3367,6 +3475,26 @@ fn saved_sidebar_keeps_drafts_saves_copies_and_restores_after_restart() {
         runtime.block_on(state.saved_searches())[1].search.definition.query,
         "garden AND NOT @type=article"
     );
+    inner.search_sidebar.picker.set_selected(2);
+    inner.search.buffer().set_text("garden planning");
+    until(|| inner.window.visible_dialog().is_none());
+    present(inner.window.upcast_ref());
+    window.open_search(false);
+    until(|| inner.search_sidebar.delete.is_mapped());
+    inner.search_sidebar.delete.emit_clicked();
+    until(|| inner.window.visible_dialog().is_some());
+    let confirm = inner.window.visible_dialog().and_downcast::<adw::AlertDialog>().unwrap();
+    assert_eq!(confirm.heading().as_deref(), Some("Delete saved search?"));
+    confirm.emit_by_name::<()>("response", &[&"delete"]);
+    confirm.close();
+    until(|| {
+        inner.search_sidebar.picker.model().is_some_and(|model| model.n_items() == 2)
+            && inner.search_sidebar.picker.selected() == 0
+            && !inner.search_sidebar.delete.get_visible()
+    });
+    assert_eq!(window.search_definition().query, "garden planning");
+
+    inner.sidebar_split.set_show_sidebar(true);
     gtk::prelude::WidgetExt::activate_action(&inner.window, "win.toggle-search", None).unwrap();
     assert!(!inner.sidebar_split.shows_sidebar());
     assert_eq!(inner.widget.text().as_deref(), Some("Garden planning"));
@@ -3376,7 +3504,7 @@ fn saved_sidebar_keeps_drafts_saves_copies_and_restores_after_restart() {
 
     let reopened = runtime.block_on(State::for_test(dirs)).unwrap();
     let saved = runtime.block_on(reopened.saved_searches());
-    assert_eq!(saved.len(), 2);
+    assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].search.name, "Everything");
     assert!(saved[0].search.definition.query.is_empty());
     runtime.block_on(reopened.finish());
@@ -3545,6 +3673,18 @@ fn repeating_task_expands_and_opens_occurrence_history() {
     until(|| task_row(&window, "Review").is_some());
     assert_eq!(window.inner().editor.borrow().as_ref().unwrap().note, project);
     click_work_title(&work_title_button(&window, "Review"), 1);
+    let drawer = &window.inner().work.drawer;
+    until(|| drawer.revealer.is_child_revealed());
+    descendants(&drawer.revealer)
+        .into_iter()
+        .find_map(|child| {
+            child
+                .downcast::<gtk::Button>()
+                .ok()
+                .filter(|button| button.tooltip_text().as_deref() == Some("Open task note"))
+        })
+        .unwrap()
+        .emit_clicked();
     let widget = &window.inner().widget;
     until(|| widget.text().as_deref() == Some("# Review") && widget.is_focus());
     assert_eq!(window.inner().editor.borrow().as_ref().unwrap().note, task);
@@ -3562,12 +3702,9 @@ fn repeating_task_expands_and_opens_occurrence_history() {
             .find(|button| button.tooltip_text().as_deref() == Some("Open parent · Project"))
     };
     until(|| parent().is_some());
-    assert!(window.inner().project_pane.scroll.is_visible());
-    assert!(
-        descendants(&window.inner().work.header)
-            .iter()
-            .any(|widget| { widget.downcast_ref::<gtk::CheckButton>().is_some() })
-    );
+    assert!(window.inner().editor_scroll.is_visible());
+    let ribbon = work_ribbon(&window.inner().work.header);
+    assert!(ribbon.first_child().is_some_and(|w| w.is::<gtk::CheckButton>()));
     let add = descendants(&window.inner().work.header)
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::Button>().ok())
@@ -3684,13 +3821,13 @@ fn repeating_task_expands_and_opens_occurrence_history() {
     until(|| widget.text().as_deref() == Some(template));
     assert_eq!(window.inner().editor.borrow().as_ref().unwrap().note, task);
     until(|| parent().is_some());
-    assert!(window.inner().project_pane.scroll.is_visible());
+    assert!(window.inner().editor_scroll.is_visible());
     let checkboxes: Vec<_> = descendants(&window.inner().work.header)
         .into_iter()
         .filter_map(|widget| widget.downcast::<gtk::CheckButton>().ok())
         .collect();
-    assert_eq!(checkboxes, show_completed_checks(&window.inner().work.header));
-    assert_eq!(checkboxes.len(), 1);
+    assert!(checkboxes.is_empty());
+    assert_eq!(show_completed_checks(&window.inner().work.filters).len(), 1);
     let summary = descendants(&window.inner().work.header)
         .into_iter()
         .find_map(|child| {
@@ -3708,11 +3845,10 @@ fn repeating_task_expands_and_opens_occurrence_history() {
     let heading = sidebar.first_child().unwrap().downcast::<gtk::Label>().unwrap();
     assert_eq!(heading.text(), "Occurrence history");
     until(|| summary.height() > 0 && heading.height() > 0);
-    let content = &window.inner().project_pane.content;
-    let bottom = summary.compute_bounds(content).unwrap();
-    let top = heading.compute_bounds(content).unwrap().y();
-    let gap = top - bottom.y() - bottom.height();
-    assert!((0.0..40.0).contains(&gap), "recurrence summary to history gap: {gap}");
+    let editor = &window.inner().widget;
+    let content = editor.parent().unwrap();
+    let editor_end = editor.compute_bounds(&content).unwrap().bottom_left().y();
+    assert!(heading.compute_bounds(&content).unwrap().y() >= editor_end);
     summary.parent().and_downcast::<gtk::Button>().unwrap().emit_clicked();
     let host = &window.inner().window;
     until(|| host.visible_dialog().is_some());

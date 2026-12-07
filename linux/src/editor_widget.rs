@@ -11,6 +11,7 @@ mod drawings;
 mod presence;
 mod spelling;
 mod tables;
+mod work_layout;
 
 pub(crate) use spelling::SpellingAction;
 
@@ -19,7 +20,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, pango};
 use zib_core::Id;
 use zib_core::clipboard::{Fragment, MIME, formatted_selection};
-use zib_core::editing::{Drawing, LinkTarget, link_at};
+use zib_core::editing::{Drawing, LinkTarget, link_at, link_span_at};
 use zib_core::editor::display::{Display, ImageSize, LinkTitle, Look, Rendered, Shape};
 use zib_core::editor::{Direction, EditTarget, Editor, ListKey, Unit};
 
@@ -27,8 +28,12 @@ use crate::checkbox;
 use crate::clipboard;
 use crate::state::State;
 
+/// The visible bullet uses about half the width inside a checkbox.
+const BULLET_WIDTH_FRACTION: f32 = 0.55;
+
 /// Space around the text, in pixels, as the text view has.
-const MARGIN_SIDES: f64 = 24.0;
+pub(crate) const MARGIN_SIDES_PX: i32 = 24;
+const MARGIN_SIDES: f64 = MARGIN_SIDES_PX as f64;
 const MARGIN_TOP: f64 = 24.0;
 const MARGIN_BOTTOM: f64 = 24.0;
 /// The width of the caret, in pixels.
@@ -44,7 +49,6 @@ const QUOTE_INDENT: f64 = 18.0;
 /// The colors of syntax, links, highlights, and the shade behind code, as red, green, blue, and
 /// alpha, as the text view has them.
 const SYNTAX: (f64, f64, f64, f64) = (0.5, 0.5, 0.5, 0.9);
-const LINK: (f64, f64, f64, f64) = (0.21, 0.52, 0.89, 1.0);
 const HIGHLIGHT: (f64, f64, f64, f64) = (0.96, 0.83, 0.18, 0.45);
 const SHADE: (f64, f64, f64, f64) = (0.5, 0.5, 0.5, 0.15);
 
@@ -206,6 +210,7 @@ mod imp {
 
     #[derive(Default)]
     pub struct EditorWidget {
+        pub(super) work: super::work_layout::Controls,
         pub read_only: Cell<bool>,
         pub asked_drawings: RefCell<HashSet<Drawing>>,
         pub(super) drawings: RefCell<drawings::Resources>,
@@ -296,6 +301,7 @@ mod imp {
         fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
             self.obj().lay_out(width);
             tables::allocate(&self.lines.borrow());
+            self.work.allocate(width);
             if let Some(menu) = &self.spelling.borrow().menu {
                 menu.present();
             }
@@ -342,14 +348,47 @@ impl EditorWidget {
         imp.images.borrow_mut().clear();
         imp.asked_drawings.borrow_mut().clear();
         imp.drawings.borrow_mut().clear();
-        while let Some(child) = self.first_child() {
-            child.unparent();
+        let mut child = self.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if !imp.work.owns(&widget) {
+                widget.unparent();
+            }
         }
         imp.table_views.borrow_mut().clear();
         imp.spelling.borrow_mut().reset();
         *imp.editor.borrow_mut() = editor;
         self.refresh_spelling();
         self.rebuild_layout();
+    }
+
+    pub(crate) fn offers_work_body(&self) -> bool {
+        self.imp().editor.borrow().as_ref().is_some_and(|editor| {
+            let text = editor.text();
+            let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+            !title.trim().is_empty()
+                && body.trim().is_empty()
+                && (!self.is_focus() || editor.selection().head <= title.len())
+        })
+    }
+
+    /// Opens the first body line of a work item whose notes are empty.
+    pub(crate) fn start_work_body(&self) {
+        self.grab_focus();
+        self.edit(|editor| {
+            let text = editor.text();
+            let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+            if !body.trim().is_empty() {
+                return;
+            }
+            let end = text.len();
+            if &text[title.len()..] == "\n" {
+                editor.move_to(end, false);
+            } else {
+                editor.select(title.len(), end);
+                editor.insert("\n");
+            }
+        });
     }
 
     /// Calls `f` after each edit the owner makes.
@@ -610,6 +649,73 @@ impl EditorWidget {
             }
         });
 
+        self.connect_text_input();
+
+        let click = gtk::GestureClick::builder().button(0).build();
+        let w = self.downgrade();
+        click.connect_pressed(move |gesture, count, x, y| {
+            if let Some(w) = w.upgrade()
+                && !w.imp().work.contains_point(&w, x, y)
+            {
+                w.pressed(gesture, count, x, y);
+            }
+        });
+        self.add_controller(click);
+        // A legacy controller sees every press and release, before the gestures and without taking
+        // part in them.
+        let buttons = gtk::EventControllerLegacy::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let w = self.downgrade();
+        buttons.connect_event(move |_, event| {
+            let Some(w) = w.upgrade() else { return glib::Propagation::Proceed };
+            match event.event_type() {
+                gdk::EventType::ButtonPress => {
+                    let held = w.imp().editor.borrow().as_ref().map(|e| w.display_selection(e));
+                    w.imp().held.borrow_mut().clone_from(&held);
+                }
+                gdk::EventType::ButtonRelease if w.imp().held.take().is_some() => w.relayout(),
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+        self.add_controller(buttons);
+        let motion = gtk::EventControllerMotion::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let w = self.downgrade();
+        motion.connect_motion(move |_, x, y| {
+            let Some(w) = w.upgrade() else { return };
+            let name = w.cursor_at(x, y);
+            if w.cursor().and_then(|cursor| cursor.name()).as_deref() != Some(name) {
+                w.set_cursor_from_name(Some(name));
+            }
+        });
+        self.add_controller(motion);
+        let drag = gtk::GestureDrag::new();
+        let w = self.downgrade();
+        drag.connect_drag_update(move |drag, dx, dy| {
+            let (Some(w), Some((x, y))) = (w.upgrade(), drag.start_point()) else { return };
+            if !w.imp().work.contains_point(&w, x, y) {
+                w.dragged(x + dx, y + dy);
+            }
+        });
+        self.add_controller(drag);
+    }
+
+    fn cursor_at(&self, x: f64, y: f64) -> &'static str {
+        if let Some(name) = self.imp().work.cursor_at(self, x, y) {
+            name
+        } else if self.imp().open_link.borrow().is_some() && self.link_at(x, y).is_some() {
+            "pointer"
+        } else if self.box_at(x, y).is_some() {
+            "default"
+        } else {
+            "text"
+        }
+    }
+
+    fn connect_text_input(&self) {
         let im = gtk::IMMulticontext::new();
         im.set_client_widget(Some(self));
         let keys = gtk::EventControllerKey::new();
@@ -626,7 +732,13 @@ impl EditorWidget {
         });
         let w = self.downgrade();
         keys.connect_key_pressed(move |_, key, _, state| {
-            w.upgrade().map_or(glib::Propagation::Proceed, |w| w.key(key, state))
+            w.upgrade().map_or(glib::Propagation::Proceed, |w| {
+                if w.imp().work.has_focus() {
+                    glib::Propagation::Proceed
+                } else {
+                    w.key(key, state)
+                }
+            })
         });
         self.add_controller(keys);
 
@@ -636,7 +748,7 @@ impl EditorWidget {
         focus.connect_enter(move |_| {
             entered.focus_in();
             if let Some(w) = w.upgrade() {
-                w.queue_draw();
+                w.focus_appearance();
                 glib::idle_add_local_once(move || {
                     if w.is_focus() {
                         w.scroll_to_cursor();
@@ -648,64 +760,21 @@ impl EditorWidget {
         focus.connect_leave(move |_| {
             left.focus_out();
             if let Some(w) = w.upgrade() {
-                w.queue_draw();
+                w.focus_appearance();
             }
         });
         self.add_controller(focus);
         *self.imp().im.borrow_mut() = Some(im);
-
-        let click = gtk::GestureClick::builder().button(0).build();
-        let w = self.downgrade();
-        click.connect_pressed(move |gesture, count, x, y| {
-            if let Some(w) = w.upgrade() {
-                w.pressed(gesture, count, x, y);
-            }
-        });
-        self.add_controller(click);
-        // A legacy controller sees every press and release, before the gestures and without taking
-        // part in them.
-        let buttons = gtk::EventControllerLegacy::builder()
-            .propagation_phase(gtk::PropagationPhase::Capture)
-            .build();
-        let w = self.downgrade();
-        buttons.connect_event(move |_, event| {
-            let Some(w) = w.upgrade() else { return glib::Propagation::Proceed };
-            match event.event_type() {
-                gdk::EventType::ButtonPress => {
-                    let held = w.imp().editor.borrow().as_ref().map(|e| e.selection().range());
-                    w.imp().held.borrow_mut().clone_from(&held);
-                }
-                gdk::EventType::ButtonRelease if w.imp().held.take().is_some() => w.relayout(),
-                _ => {}
-            }
-            glib::Propagation::Proceed
-        });
-        self.add_controller(buttons);
-        // The pointer shows as an arrow over a task box, as over a button.
-        let motion = gtk::EventControllerMotion::new();
-        let w = self.downgrade();
-        motion.connect_motion(move |_, x, y| {
-            let Some(w) = w.upgrade() else { return };
-            let name = if w.box_at(x, y).is_some() { "default" } else { "text" };
-            if w.cursor().and_then(|cursor| cursor.name()).as_deref() != Some(name) {
-                w.set_cursor_from_name(Some(name));
-            }
-        });
-        self.add_controller(motion);
-        let drag = gtk::GestureDrag::new();
-        let w = self.downgrade();
-        drag.connect_drag_update(move |drag, dx, dy| {
-            let (Some(w), Some((x, y))) = (w.upgrade(), drag.start_point()) else { return };
-            w.dragged(x + dx, y + dy);
-        });
-        self.add_controller(drag);
     }
 
     /// Lays the lines out at `width` if the text or the width changed since, and returns the
     /// height they take.
     fn lay_out(&self, width: i32) -> i32 {
         let imp = self.imp();
-        if imp.laid_width.get() != width || imp.lines.borrow().is_empty() {
+        let note = self.has_css_class("zib-note-editor");
+        let top = if note { 12.0 } else { MARGIN_TOP };
+        let work_changed = imp.work.measure(width);
+        if work_changed || imp.laid_width.get() != width || imp.lines.borrow().is_empty() {
             self.prune_drawings();
             imp.laid_width.set(width);
             let editor = imp.editor.borrow();
@@ -715,7 +784,7 @@ impl EditorWidget {
                 .held
                 .borrow()
                 .clone()
-                .or_else(|| editor.as_ref().map(|e| e.selection().range()))
+                .or_else(|| editor.as_ref().map(|e| self.display_selection(e)))
                 .unwrap_or_default();
             let shown = editor.as_ref().map(|e| e.display_for(&selection)).unwrap_or_default();
             let (body, column) = measure_fonts(self.upcast_ref());
@@ -728,8 +797,11 @@ impl EditorWidget {
             };
             tables::begin(self);
             let mut lines = Vec::new();
-            let mut y = MARGIN_TOP;
-            for paragraph in shown.paragraphs(text) {
+            let mut y = top;
+            // The placeholder takes the place of empty body lines until the owner clicks it.
+            let show_hint = imp.work.has_fields() && self.offers_work_body();
+            let visible_lines = if show_hint { 1 } else { usize::MAX };
+            for paragraph in shown.paragraphs(text).into_iter().take(visible_lines) {
                 let mut line = self.layout_line(&context, paragraph.range, y, lines.last());
                 if let Some(index) = paragraph.drawing {
                     let drawing = &shown.drawings[index];
@@ -762,6 +834,9 @@ impl EditorWidget {
                     }
                 }
                 y = line.y + line.height;
+                if lines.is_empty() {
+                    y = imp.work.after_title(y);
+                }
                 lines.push(line);
             }
             *imp.lines.borrow_mut() = lines;
@@ -769,10 +844,30 @@ impl EditorWidget {
             tables::allocate(&imp.lines.borrow());
         }
         let lines = imp.lines.borrow();
-        let bottom = lines.last().map_or(MARGIN_TOP, |line| line.y + line.height);
+        let bottom = lines.last().map_or(top, |line| line.y + line.height);
+        let bottom = bottom.max(imp.work.bottom());
+        let margin = if note { 4.0 } else { MARGIN_BOTTOM };
         #[allow(clippy::cast_possible_truncation)]
-        let height = (bottom + MARGIN_BOTTOM + self.end_space()).ceil() as i32;
+        let height = (bottom + margin + self.end_space()).ceil() as i32;
         height
+    }
+
+    fn display_selection(&self, editor: &zib_core::editor::Editor) -> Range<usize> {
+        if self.has_css_class("zib-note-editor") && !self.is_focus() {
+            // An inactive note is a reading surface. No markdown span touches its selection.
+            let outside = editor.text().len().saturating_add(1);
+            outside..outside
+        } else {
+            editor.selection().range()
+        }
+    }
+
+    fn focus_appearance(&self) {
+        if self.has_css_class("zib-note-editor") {
+            self.rebuild_layout();
+        } else {
+            self.queue_draw();
+        }
     }
 
     /// Keep current sources and the previous results that still appear while replacements render.
@@ -794,6 +889,10 @@ impl EditorWidget {
         let (start, end) = (range.start, range.end);
         let Layout { body, column, display: shown, text, wrap } = *context;
         let imp = self.imp();
+        let drawer_title = start == 0 && self.has_css_class("zib-task-drawer-editor");
+        let work_title = start == 0 && self.has_css_class("zib-work-editor");
+        let (leading, trailing) = if start == 0 { imp.work.title_insets() } else { (0.0, 0.0) };
+        let wrap = wrap - leading - trailing;
         let dark = adw::StyleManager::default().is_dark();
         let (pieces, shown_text) = pieces(text, start, end, shown);
         let columns = shown.pads.iter().filter(|(lines, _)| lines.contains(&start));
@@ -810,12 +909,21 @@ impl EditorWidget {
                 .filter(|q| q.start == q.line.start || q.start < start)
                 .map_or(0.0, |q| q.depth as f64 * QUOTE_INDENT);
         let layout = self.create_pango_layout(Some(&shown_text));
+        let note = self.has_css_class("zib-note-editor");
+        let is_shaded = |at| shown.shaded.binary_search_by_key(&at, |line| line.start).is_ok();
+        let shaded = is_shaded(start);
+        if note && !shaded {
+            layout.set_line_spacing(1.35);
+        }
         layout.set_width(units((wrap - pad - inset).max(1.0)));
         layout.set_wrap(pango::WrapMode::WordChar);
         let attributes = pango::AttrList::new();
         let mut backgrounds = Vec::new();
         let heading = style_source(&attributes, &pieces, shown, start..end, dark, &mut backgrounds);
         style_labels(&attributes, &pieces, shown, dark, &mut backgrounds);
+        if start == 0 && note {
+            style_title(&attributes, drawer_title, work_title, heading);
+        }
         // The text under a bullet or a box stays, unseen, to keep its room.
         let markers: Vec<(Range<usize>, Shape)> = shown
             .markers
@@ -853,12 +961,16 @@ impl EditorWidget {
             },
         );
         layout.set_attributes(Some(&attributes));
-        if heading {
-            y += HEADING_SPACE;
+        if (heading || work_title) && !drawer_title {
+            y += if note && start == 0 { 4.0 } else { HEADING_SPACE };
         }
-        let shaded = shown.shaded.iter().any(|shaded| shaded.start == start);
-        let height = pixels(layout.size().1);
-        let left = MARGIN_SIDES + pad + inset;
+        let gap = if note && !(shaded && is_shaded(end + 1)) { 3.0 } else { 0.0 };
+        let mut height = pixels(layout.size().1) + gap;
+        if start == 0 {
+            let first_line = pixels(layout.cursor_pos(0).0.height());
+            height += imp.work.align_title(&mut y, first_line);
+        }
+        let left = MARGIN_SIDES + leading + pad + inset;
         Line {
             blocks: Vec::new(),
             start,
@@ -909,10 +1021,11 @@ impl EditorWidget {
     /// change the adjustment's extent or add trailing scroll space.
     fn own_scroller(&self) -> Option<gtk::ScrolledWindow> {
         let (scrolled, content) = self.scroll_parent()?;
-        (content == self.clone().upcast::<gtk::Widget>()).then_some(scrolled)
+        (self.has_css_class("zib-note-editor") || content == self.clone().upcast::<gtk::Widget>())
+            .then_some(scrolled)
     }
 
-    fn scroll_parent(&self) -> Option<(gtk::ScrolledWindow, gtk::Widget)> {
+    pub(crate) fn scroll_parent(&self) -> Option<(gtk::ScrolledWindow, gtk::Widget)> {
         let scrolled = self
             .ancestor(gtk::ScrolledWindow::static_type())
             .and_then(|widget| widget.downcast::<gtk::ScrolledWindow>().ok())?;
@@ -928,6 +1041,10 @@ impl EditorWidget {
     /// An 80% viewport buffer below a note keeps its last lines visible. Editors inside a chat's
     /// shared history don't add space between messages.
     fn end_space(&self) -> f64 {
+        // The detail below the editor must follow its last paragraph in the shared scroll area.
+        if self.has_css_class("zib-note-editor") {
+            return 0.0;
+        }
         let adjustment = self.own_scroller().map(|scrolled| scrolled.vadjustment());
         let mut watched = self.imp().scroll_adjustment.borrow_mut();
         if watched.as_ref().map(|(adjustment, _)| adjustment) != adjustment.as_ref() {
@@ -973,7 +1090,13 @@ impl EditorWidget {
     /// Revealing or hiding source must not add blank space above the note or grow its end buffer.
     fn restore_view(&self, scrolled: &gtk::ScrolledWindow, requested: f64) {
         let adjustment = scrolled.vadjustment();
-        let height = f64::from(self.lay_out(self.imp().laid_width.get()));
+        let height = if self.has_css_class("zib-note-editor")
+            && let Some((_, content)) = self.scroll_parent()
+        {
+            f64::from(content.measure(gtk::Orientation::Vertical, content.width()).1)
+        } else {
+            f64::from(self.lay_out(self.imp().laid_width.get()))
+        };
         let upper = height.max(adjustment.page_size());
         adjustment.set_upper(upper);
         adjustment.set_value(requested.clamp(0.0, upper - adjustment.page_size()));
@@ -1065,6 +1188,7 @@ impl EditorWidget {
             tables::snapshot(self, snapshot, line);
         }
         presence::draw(self, snapshot, &lines, &editor.remote_selections());
+        imp.work.snapshot(self, snapshot);
         if self.has_focus()
             && let Some((x, y, height)) = caret_rect(&lines, editor.selection().head)
         {
@@ -1129,11 +1253,34 @@ impl EditorWidget {
 
     /// The link under an actual glyph, including any part of a drawn title.
     fn link_at(&self, x: f64, y: f64) -> Option<LinkTarget> {
-        let target =
-            self.source_position(x, y).map(|(_, start)| start).or_else(|| self.image_at(x, y));
-        if let Some(at) = target {
-            let editor = self.imp().editor.borrow();
-            return link_at(editor.as_ref()?.text(), at);
+        let at = self.link_hit_position(x, y)?;
+        link_at(self.imp().editor.borrow().as_ref()?.text(), at)
+    }
+
+    /// Opens the link at the caret if there is one and this editor can open it.
+    pub fn follow_link_at_caret(&self) -> bool {
+        let target = self
+            .imp()
+            .editor
+            .borrow()
+            .as_ref()
+            .and_then(|editor| link_at(editor.text(), editor.selection().head));
+        self.follow_link(target)
+    }
+
+    fn follow_link(&self, target: Option<LinkTarget>) -> bool {
+        let open = self.imp().open_link.borrow();
+        let (Some(target), Some(open)) = (target, open.as_ref()) else { return false };
+        open(target);
+        true
+    }
+
+    /// The source byte of the glyph or linked image hit, before deciding where to put the caret.
+    fn link_hit_position(&self, x: f64, y: f64) -> Option<usize> {
+        if let Some(at) =
+            self.source_position(x, y).map(|(_, start)| start).or_else(|| self.image_at(x, y))
+        {
+            return Some(at);
         }
         let lines = self.imp().lines.borrow();
         let line = lines.iter().find(|l| l.y <= y && y < l.y + l.height)?;
@@ -1145,9 +1292,34 @@ impl EditorWidget {
         if line.images.iter().any(|image| image.index <= index && index < image.index + 3) {
             return None;
         }
-        let at = line.source(index);
-        let editor = self.imp().editor.borrow();
-        link_at(editor.as_ref()?.text(), at)
+        Some(line.source(index))
+    }
+
+    fn edit_link_at(&self, x: f64, y: f64) -> bool {
+        let Some(hit) = self.link_hit_position(x, y) else { return false };
+        let at = self.position_at(x, y);
+        let inside = {
+            let editor = self.imp().editor.borrow();
+            let Some(editor) = editor.as_ref() else { return false };
+            let text = editor.text();
+            let Some((range, target)) = link_span_at(text, hit) else { return false };
+            // A drawn title maps to the edges of the source. Enter the link after its opener.
+            if range.start < at && at < range.end {
+                at
+            } else {
+                let source = &text[range.clone()];
+                let opener = match target {
+                    LinkTarget::Note(_) | LinkTarget::NoteFragment(..) => {
+                        if source.starts_with('!') { 3 } else { 2 }
+                    }
+                    LinkTarget::Web(_) => source.chars().next().map_or(0, char::len_utf8),
+                };
+                range.start + opener
+            }
+        };
+        self.imp().held.take();
+        self.edit(|editor| editor.move_to(inside, false));
+        true
     }
 
     /// The place in the text nearest a point in the widget.
@@ -1618,27 +1790,36 @@ impl EditorWidget {
             gesture.set_state(gtk::EventSequenceState::Claimed);
             return;
         }
+        if gesture.current_button() == gdk::BUTTON_PRIMARY
+            && self.imp().work.has_fields()
+            && y >= self.imp().work.bottom()
+            && self.offers_work_body()
+        {
+            self.start_work_body();
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            return;
+        }
         self.grab_focus();
         if let Some(im) = self.imp().im.borrow().as_ref() {
             im.reset();
         }
         self.imp().on_box.set(false);
+        let modifiers = gesture.current_event_state() & gtk::accelerator_get_default_mod_mask();
         if gesture.current_button() == gdk::BUTTON_PRIMARY
-            && gesture.current_event_state().contains(gdk::ModifierType::CONTROL_MASK)
-            && let Some(target) = self.link_at(x, y)
+            && match modifiers {
+                gdk::ModifierType::CONTROL_MASK => self.edit_link_at(x, y),
+                _ if modifiers.is_empty() => self.follow_link(self.link_at(x, y)),
+                _ => false,
+            }
         {
             self.imp().on_box.set(true);
-            if let Some(open) = self.imp().open_link.borrow().as_ref() {
-                open(target);
-            }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             return;
         }
         // Each click on a drawn task box toggles it, a double click's second too, and leaves the
         // cursor where it was.
-        let plain = gesture.current_event_state() & gtk::accelerator_get_default_mod_mask();
         if gesture.current_button() == gdk::BUTTON_PRIMARY
-            && plain.is_empty()
+            && modifiers.is_empty()
             && !self.imp().read_only.get()
             && let Some(at) = self.box_at(x, y)
         {
@@ -1652,7 +1833,7 @@ impl EditorWidget {
         }
         let at = self.position_at(x, y);
         if gesture.current_button() == gdk::BUTTON_PRIMARY
-            && plain.is_empty()
+            && modifiers.is_empty()
             && self.select_cell_at(x, y)
         {
             self.imp().on_box.set(true);
@@ -1909,19 +2090,6 @@ pub(crate) fn math_scale(widget: &impl IsA<gtk::Widget>) -> f64 {
     zib_core::render::math_scale(pixels)
 }
 
-/// The color of a heading of `level`: a hue from the GNOME palette for each of the first four
-/// levels, purple, blue, green, and orange, in a darker shade on a light background and a lighter
-/// one on a dark background. Deeper levels share the fourth's.
-fn heading_color(level: u8, dark: bool) -> &'static str {
-    let (light, dark_shade) = match level {
-        1 => ("#813d9c", "#dc8add"),
-        2 => ("#1a5fb4", "#99c1f1"),
-        3 => ("#26a269", "#8ff0a4"),
-        _ => ("#c64600", "#ffbe6f"),
-    };
-    if dark { dark_shade } else { light }
-}
-
 fn units(pixels: f64) -> i32 {
     #[allow(clippy::cast_possible_truncation)]
     let units = (pixels * f64::from(pango::SCALE)).round() as i32;
@@ -2082,16 +2250,10 @@ fn attributes_of(look: Look, dark: bool) -> Vec<pango::Attribute> {
                 3 => 1.2,
                 _ => 1.0,
             };
-            let color = gdk::RGBA::parse(heading_color(level, dark))
-                .map_or((0.0, 0.0, 0.0, 1.0), |c| {
-                    (f64::from(c.red()), f64::from(c.green()), f64::from(c.blue()), 1.0)
-                });
-            let mut attributes = vec![
+            vec![
                 pango::AttrInt::new_weight(pango::Weight::Bold).upcast(),
                 pango::AttrFloat::new_scale(scale).upcast(),
-            ];
-            attributes.extend(foreground(color));
-            attributes
+            ]
         }
         Look::Emphasis => vec![pango::AttrInt::new_style(pango::Style::Italic).upcast()],
         Look::Strong => vec![pango::AttrInt::new_weight(pango::Weight::Bold).upcast()],
@@ -2102,7 +2264,15 @@ fn attributes_of(look: Look, dark: bool) -> Vec<pango::Attribute> {
         Look::Link => {
             let mut attributes =
                 vec![pango::AttrInt::new_underline(pango::Underline::Single).upcast()];
-            attributes.extend(foreground(LINK));
+            let accent = if dark { crate::style::DARK_ACCENT } else { crate::style::LIGHT_ACCENT };
+            if let Ok(color) = gdk::RGBA::parse(accent) {
+                attributes.extend(foreground((
+                    f64::from(color.red()),
+                    f64::from(color.green()),
+                    f64::from(color.blue()),
+                    1.0,
+                )));
+            }
             attributes
         }
         Look::Quote => {
@@ -2301,6 +2471,20 @@ fn draw_image_source(
     }
     snapshot.append_layout(source, color);
     snapshot.restore();
+}
+
+fn style_title(attributes: &pango::AttrList, drawer: bool, work: bool, heading: bool) {
+    if drawer {
+        attributes.change(pango::AttrString::new_family("sans-serif"));
+        attributes.change(pango::AttrFloat::new_scale(1.05));
+        attributes.change(pango::AttrInt::new_weight(pango::Weight::Semibold));
+    } else if work || heading {
+        attributes.change(pango::AttrFloat::new_scale(2.65));
+        attributes.change(pango::AttrInt::new_letter_spacing(units(-1.0)));
+        if work {
+            attributes.change(pango::AttrInt::new_weight(pango::Weight::Bold));
+        }
+    }
 }
 
 /// Applies source styles to visible runs, including inherited styles on drawn titles.
@@ -2600,8 +2784,9 @@ fn draw_marker(
                 pixels(ink.width()) as f32,
                 pixels(ink.height()) as f32,
             );
-            // Round inward so the glyph fits between the pixels touched by the checkbox border.
-            let inner = rect.inset_r(checkbox::border(side), 0.0);
+            let width = (side - 2.0 * checkbox::border(side)) * BULLET_WIDTH_FRACTION;
+            // Round inward to keep the marker's bounds on whole device pixels.
+            let inner = rect.inset_r((side - width) / 2.0, 0.0);
             let left = ((surface_x + f64::from(inner.x())) * device_scale).ceil();
             let right = ((surface_x + f64::from(inner.x() + inner.width())) * device_scale).floor();
             if right <= left {
@@ -2865,7 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn painted_bullets_match_the_checkbox_interior_width() {
+    fn painted_bullets_stay_smaller_than_checkboxes() {
         let Some(widget) = widget("- [ ] to do\n- dash\n* dot\n+ plus\n\n|End") else { return };
         let font = pango::FontDescription::from_string("Adwaita Sans 11");
         widget.pango_context().set_font_description(&font);
@@ -2921,8 +3106,12 @@ mod tests {
         renderer.unrealize();
         for (scale, size, inside, widths) in measured {
             assert!(inside > 0 && inside < size / 2);
+            let expected =
+                f64::from(u32::try_from(inside).unwrap()) * f64::from(BULLET_WIDTH_FRACTION);
             for (shape, width) in widths {
-                assert!(width.abs_diff(inside) <= 1, "{shape:?} at {scale}×: {width} vs {inside}");
+                let actual = f64::from(u32::try_from(width).unwrap());
+                assert!(width > 0 && width < inside);
+                assert!((actual - expected).abs() <= 2.0, "{shape:?} at {scale}×: {width}");
             }
         }
     }
@@ -3323,6 +3512,25 @@ mod tests {
         let bar = quote_rects(line)[0];
         assert!((f64::from(bar.y()) - line.y) < 10.0);
         assert_eq!(f64::from(bar.y() + bar.height()), line.y + line.height);
+    }
+
+    #[test]
+    fn note_code_block_rows_touch_without_removing_the_prose_gap() {
+        let Some(widget) = widget("Before\n\n```table\n- one\n\n- two|\n```\nAfter") else {
+            return;
+        };
+        widget.add_css_class("zib-note-editor");
+        widget.rebuild_layout();
+        let lines = widget.imp().lines.borrow();
+        let block: Vec<_> = lines.iter().filter(|line| line.shaded).collect();
+        assert_eq!(block.len(), 5);
+        for pair in block.windows(2) {
+            let bottom = pair[0].y + pixels(pair[0].layout.size().1);
+            assert!((pair[1].y - bottom).abs() < 0.001);
+        }
+        let last = block.last().unwrap();
+        let bottom = last.y + pixels(last.layout.size().1);
+        assert!(lines.last().unwrap().y > bottom);
     }
 
     #[test]
@@ -3781,6 +3989,28 @@ mod tests {
     }
 
     #[test]
+    fn full_task_titles_match_project_titles_without_markdown_headings() {
+        let project = widget("# Same title\n|Notes").unwrap();
+        let task = widget("Same title\n|Notes").unwrap();
+        let drawer = widget("Same title\n|Notes").unwrap();
+        for editor in [&project, &task, &drawer] {
+            editor.add_css_class("zib-note-editor");
+        }
+        project.set_note_kind(zib_core::schema::PROJECT);
+        task.set_note_kind(zib_core::schema::TASK);
+        drawer.add_css_class("zib-task-drawer-editor");
+        let title = |editor: &EditorWidget| {
+            editor.lay_out(601);
+            let lines = editor.imp().lines.borrow();
+            (lines[0].layout.text(), lines[0].layout.size().1, lines[0].y)
+        };
+        let full = title(&task);
+        assert_eq!(full, title(&project));
+        assert_eq!(full.0, "Same title");
+        assert!(full.1 > title(&drawer).1);
+    }
+
+    #[test]
     fn maps_drawn_titles_to_source_and_opens_every_glyph() {
         let id: Id = "01k97krzh1fcx9rk9fhsgt1de7".parse().unwrap();
         let text = format!("**[[{id}]]** after\n|end");
@@ -3808,7 +4038,17 @@ mod tests {
             );
         }
         assert_eq!(widget.link_at(x, y - 2.0), None);
+        let (last, _) = line.layout.text()[..label.len].char_indices().last().unwrap();
+        let cell = line.layout.index_to_pos(i32::try_from(last).unwrap());
+        let right = x + pixels(cell.x()) + pixels(cell.width()) * 0.75;
+        let middle = y + pixels(cell.y()) + pixels(cell.height()) / 2.0;
         drop(lines);
+        assert_eq!(widget.position_at(right, middle), 32);
+        *widget.imp().held.borrow_mut() = Some(head(&widget)..head(&widget));
+        assert!(widget.edit_link_at(right, middle));
+        assert_eq!(head(&widget), 4);
+        assert!(widget.imp().lines.borrow()[0].layout.text().contains(&id.to_string()));
+
         widget.edit(|e| e.move_to(2, false));
         assert!(widget.imp().lines.borrow()[0].layout.text().contains(&id.to_string()));
     }

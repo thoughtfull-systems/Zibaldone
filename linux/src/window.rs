@@ -1,7 +1,7 @@
 //! The main window: the spaces that show, one list of their notes, search, and the note editor.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,14 +20,13 @@ use zib_core::sync::{LiveEvent, Selection, SyncState};
 use zib_core::{Channel, Id};
 
 use crate::app::core;
-use crate::bottom_pane::BottomPane;
-use crate::editor_widget::{EditorWidget, PasteTarget, SpellingAction};
+use crate::editor_widget::{EditorWidget, MARGIN_SIDES_PX, PasteTarget, SpellingAction};
 use crate::state::State;
 use crate::tables;
 
 mod media;
 mod pdf;
-mod project_pane;
+mod properties;
 mod quick_search;
 mod results;
 mod search_completion;
@@ -36,31 +35,38 @@ mod search_sidebar;
 mod tasks;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
-use project_pane::ProjectPane;
 use search_completion::SearchCompletion;
 use search_pane::SearchPane;
 use search_sidebar::SearchSidebar;
+use workspace::{TaskView, Workspace};
+
+const CHAT_DEFAULT_WIDTH: i32 = 320;
+const CHAT_WIDTH_PAUSE: Duration = Duration::from_millis(500);
+const EDITOR_SIDE_GUTTER: i32 = 30;
 
 /// How long metadata and search updates wait after typing stops, or while editing live.
 const REPORT_LIVE: Duration = Duration::from_millis(50);
 const REPORT_PAUSE: Duration = Duration::from_secs(3);
-/// How long the chat's width waits after the divider stops moving before the machine saves it.
-const CHAT_WIDTH_PAUSE: Duration = Duration::from_millis(500);
 
 /// The window, which the instance opens on `activate`.
 #[derive(Clone)]
 pub struct Window(Rc<Inner>);
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Location {
+    Empty,
+    Note(Id, Id),
+    Tasks(TaskView),
+}
+
 pub struct Inner {
     chat: crate::chat::Chat,
-    /// The note's side and the chat's, with the divider between them.
-    panes: gtk::Paned,
-    /// The chat's width on this machine, once loaded, which it takes each time it shows.
     chat_width: Cell<Option<i32>>,
-    /// Whether the shown chat has taken its width, so moving the divider now changes it.
     chat_width_restored: Cell<bool>,
     chat_width_timer: RefCell<Option<glib::SourceId>>,
+    panes: gtk::Paned,
     state: Arc<State>,
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
@@ -70,7 +76,6 @@ pub struct Inner {
     spaces: RefCell<Vec<(Id, String, bool)>>,
     /// The space the owner last put a note into.
     last_space: Cell<Option<Id>>,
-    new_note_menu: gio::Menu,
     quick_search: gtk::Popover,
     search: gtk::TextView,
     search_completion: SearchCompletion,
@@ -88,28 +93,25 @@ pub struct Inner {
     metadata_generation: Cell<u64>,
     /// Counts drawing refreshes so typing waits for a short pause before rendering.
     drawing_generation: Cell<u64>,
-    archive: gtk::Button,
-    title: adw::WindowTitle,
+    archive: gio::SimpleAction,
     stack: gtk::Stack,
-    note_metadata: gtk::MenuButton,
+    note_properties: RefCell<Option<adw::Dialog>>,
     /// The note's text above the notes that link to it, which show only when there are some.
-    backlinks: Rc<BottomPane>,
-    backlinks_panel: gtk::Box,
+    backlinks_label: gtk::Label,
+    backlinks_panel: gtk::Expander,
     backlinks_list: gtk::ListBox,
     /// The space, identifier, and title of each note in the backlinks list, in its order.
-    backlink_rows: RefCell<Vec<(Id, Id, String)>>,
+    backlink_rows: RefCell<Vec<Backlink>>,
     /// Counts backlink lookups, so an older result cannot replace a newer list.
     backlinks_generation: Cell<u64>,
     /// Set while a lookup that also restores the open note's backlinks height is under way.
     backlinks_restoring: Cell<bool>,
     editor_scroll: gtk::ScrolledWindow,
-    project_pane: ProjectPane,
-    /// The notes opened before the open one, the latest last, and those to go forward to again.
-    back: RefCell<Vec<(Id, Id)>>,
-    forward: RefCell<Vec<(Id, Id)>>,
+    /// The earlier and later locations, with the closest location at the end of each list.
+    back: RefCell<Vec<Location>>,
+    forward: RefCell<Vec<Location>>,
     back_button: gtk::Button,
     forward_button: gtk::Button,
-    open_file: gtk::Button,
     media_image: gtk::Picture,
     media_notes_width: Cell<Option<i32>>,
     media_notes_write: Arc<tokio::sync::Mutex<()>>,
@@ -122,12 +124,14 @@ pub struct Inner {
     pdf_highlight: Cell<Option<Id>>,
     pdf_position_saved: RefCell<Option<async_channel::Receiver<()>>>,
     status: gtk::MenuButton,
+    status_icon: gtk::Image,
     editor: RefCell<Option<Editor>>,
     /// Whether the note that opens next takes the focus, as a new note does.
     focus_body: Cell<bool>,
     /// The note editor, backed directly by the space's Loro text.
     widget: EditorWidget,
     work: tasks::WorkPanel,
+    workspace: Workspace,
     /// The metadata and search update after a pause in typing.
     body_timer: RefCell<Option<glib::SourceId>>,
 }
@@ -141,6 +145,14 @@ struct Editor {
     fields: Vec<(String, Value)>,
     titles: HashMap<Id, LinkTitle>,
     cursors: Option<tokio::sync::broadcast::Sender<(Id, Vec<Selection>)>>,
+}
+
+#[derive(PartialEq)]
+struct Backlink {
+    note: Id,
+    preview: String,
+    space: Id,
+    title: String,
 }
 
 /// A link target that already exists, or a note to create before inserting its link.
@@ -174,27 +186,23 @@ impl Window {
         if state.channel == Channel::Development {
             window.add_css_class("devel");
         }
-        let new_note_menu = gio::Menu::new();
-        let new_note = adw::SplitButton::builder()
-            .icon_name("document-new-symbolic")
-            .tooltip_text("New note")
-            .dropdown_tooltip("New note in a space")
-            .menu_model(&new_note_menu)
-            .build();
-        let add_file = gtk::Button::from_icon_name("mail-attachment-symbolic");
-        add_file.set_tooltip_text(Some("Add files"));
+        window.add_css_class("zib-window");
+        crate::style::follow_desktop_theme(&window);
+        let workspace = Workspace::new();
+        let new_note = workspace::icon_button("New note", "list-add-symbolic");
+        new_note.add_css_class("suggested-action");
         let menu = gio::Menu::new();
-        menu.append(Some("Edit Space Dictionary"), Some("win.edit-space-dictionary"));
+        menu.append(Some("Edit space dictionary…"), Some("win.edit-space-dictionary"));
         menu.append(Some("New space…"), Some("win.new-space"));
         menu.append(Some("Rename space…"), Some("win.rename-space"));
         menu.append(Some("Share space…"), Some("win.share-space"));
-        menu.append(Some("Move note to space…"), Some("win.move-note"));
         menu.append(Some("Move notes to space…"), Some("win.move-notes"));
-        menu.append(Some("Settings…"), Some("win.settings"));
-        menu.append(Some("Add machine…"), Some("win.add-machine"));
-        menu.append(Some("Quit"), Some("app.quit"));
-        let menu_button =
-            gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build();
+        workspace.configure_spaces(&menu);
+        let settings = gtk::Button::builder()
+            .icon_name("emblem-system-symbolic")
+            .tooltip_text("Settings")
+            .action_name("win.settings")
+            .build();
         let sort_menu = gio::Menu::new();
         sort_menu.append(Some("Due date"), Some("win.sort-notes::due"));
         sort_menu.append(Some("Last modified"), Some("win.sort-notes::modified"));
@@ -225,115 +233,117 @@ impl Window {
             .spacing(8)
             .css_classes(["zib-search-sidebar", "zib-sidebar"])
             .build();
-        sidebar_box.append(&search_sidebar.widget);
+        sidebar_box.append(&workspace.results_header);
         let results_scroll = gtk::ScrolledWindow::builder().child(&list).vexpand(true).build();
         sidebar_box.append(&results_scroll);
 
-        let title = adw::WindowTitle::new("", "");
         let content_header = adw::HeaderBar::new();
-        content_header.set_title_widget(Some(&title));
+        content_header.add_css_class("zib-top-bar");
+        content_header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
         let sidebar_toggle = gtk::ToggleButton::builder()
             .icon_name("sidebar-show-symbolic")
-            .active(true)
-            .tooltip_text("Show or hide search sidebar")
+            .tooltip_text("Show or hide search results")
+            .css_classes(["flat"])
             .build();
-        sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Search sidebar")]);
+        sidebar_toggle.update_property(&[gtk::accessible::Property::Label("Search results")]);
         let quick_search = gtk::Popover::builder().position(gtk::PositionType::Bottom).build();
         let popup = quick_search.downgrade();
-        title.connect_unrealize(move |_| {
+        workspace.search_button.connect_unrealize(move |_| {
             if let Some(popup) = popup.upgrade()
                 && popup.parent().is_some()
             {
                 popup.unparent();
             }
         });
-        content_header.pack_start(&sidebar_toggle);
-        content_header.pack_start(&new_note);
-        content_header.pack_start(&add_file);
-        content_header.pack_end(&menu_button);
-
-        let chat_toggle = gtk::Button::from_icon_name("user-available-symbolic");
-        chat_toggle.set_tooltip_text(Some("Show or hide AI chat (Ctrl+Tab)"));
-        content_header.pack_end(&chat_toggle);
-        let open_file = gtk::Button::from_icon_name("document-open-symbolic");
-        open_file.set_tooltip_text(Some("Open the file"));
-        open_file.set_visible(false);
+        let chat_toggle = workspace::icon_button("Agent", "starred-symbolic");
+        chat_toggle.add_css_class("flat");
+        chat_toggle.set_tooltip_text(Some("Show or hide Agent (Ctrl+Tab)"));
         let media_toggle = gtk::Button::with_label("Show notes");
         media_toggle.set_visible(false);
         let back_button = gtk::Button::from_icon_name("go-previous-symbolic");
         back_button.set_tooltip_text(Some("Back"));
         let forward_button = gtk::Button::from_icon_name("go-next-symbolic");
         forward_button.set_tooltip_text(Some("Forward"));
-        let delete = gtk::Button::from_icon_name("user-trash-symbolic");
-        delete.set_tooltip_text(Some("Delete the note"));
-        let archive = gtk::Button::with_label("Archive");
-        archive.set_visible(false);
-        let status = gtk::MenuButton::builder()
-            .icon_name("emblem-synchronizing-symbolic")
-            .popover(&crate::status::popover(state.clone()))
-            .build();
+        let archive = gio::SimpleAction::new("archive-note", None);
+        archive.set_enabled(false);
+        let status_icon = gtk::Image::from_icon_name("view-refresh-symbolic");
+        let status_label = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        status_label.append(&status_icon);
+        status_label.append(&gtk::Label::new(Some("Sync")));
+        let sync_details = crate::status::popover(state.clone());
+        let sync_settings =
+            gtk::Button::builder().label("Sync settings…").action_name("win.sync-settings").build();
+        let sync_panel = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        let child = sync_details.child().expect("sync details contain a list");
+        sync_details.set_child(None::<&gtk::Widget>);
+        sync_panel.append(&child);
+        sync_panel.append(&sync_settings);
+        sync_details.set_child(Some(&sync_panel));
+        sync_settings.connect_clicked(glib::clone!(
+            #[weak]
+            sync_details,
+            move |_| sync_details.popdown()
+        ));
+        let status = gtk::MenuButton::builder().child(&status_label).popover(&sync_details).build();
         status.add_css_class("flat");
+        status.add_css_class("zib-sync");
+        for button in [&back_button, &forward_button, &settings] {
+            button.add_css_class("flat");
+        }
         content_header.pack_start(&back_button);
         content_header.pack_start(&forward_button);
-        content_header.pack_start(&open_file);
-        content_header.pack_start(&media_toggle);
-        let note_metadata = gtk::MenuButton::builder().label("Note metadata").build();
-        note_metadata.set_visible(false);
-        content_header.pack_start(&note_metadata);
-        content_header.pack_end(&status);
-        content_header.pack_end(&delete);
-        content_header.pack_end(&archive);
-        let print_menu = gio::Menu::new();
-        print_menu.append(Some("Print with linked notes…"), Some("win.print-linked"));
-        let print = adw::SplitButton::builder()
-            .icon_name("printer-symbolic")
-            .tooltip_text("Print")
-            .dropdown_tooltip("More ways to print")
-            .menu_model(&print_menu)
-            .action_name("win.print")
-            .build();
-        content_header.pack_end(&print);
+        content_header.pack_start(&workspace.space_button);
+        content_header.pack_end(&settings);
+        content_header.pack_end(&workspace.create_work);
+        content_header.pack_end(&new_note);
+        content_header.pack_end(&workspace.search_button);
+        workspace.views.prepend(&sidebar_toggle);
+        workspace.views.append(&media_toggle);
+        workspace.footer.prepend(&status);
+        workspace.footer.append(&chat_toggle);
 
         let widget = EditorWidget::default();
+        widget.add_css_class("zib-note-editor");
         let work = tasks::WorkPanel::new();
+        let backlinks_list = gtk::ListBox::new();
+        backlinks_list.add_css_class("zib-backlink-list");
+        backlinks_list.set_selection_mode(gtk::SelectionMode::None);
+        let backlinks_label = gtk::Label::new(None);
+        let linked = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        linked.append(&gtk::Image::from_icon_name("insert-link-symbolic"));
+        linked.append(&backlinks_label);
+        let backlinks_panel = gtk::Expander::builder()
+            .label_widget(&linked)
+            .child(&backlinks_list)
+            .css_classes(["zib-backlinks"])
+            .visible(false)
+            .build();
+        let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        editor_column.add_css_class("zib-note-column");
+        editor_column.set_margin_start(EDITOR_SIDE_GUTTER);
+        editor_column.set_margin_end(EDITOR_SIDE_GUTTER);
+        editor_column.append(&workspace.note_tools);
+        widget.set_work_controls(&work.header, None, None);
+        editor_column.append(&widget);
+        editor_column.append(&work.filters);
+        editor_column.append(&work.widget);
+        editor_column.append(&backlinks_panel);
+        let gutters = 2 * (EDITOR_SIDE_GUTTER + MARGIN_SIDES_PX);
+        let size = column_size(window.default_width(), gutters);
+        let editor_clamp = adw::Clamp::builder()
+            .maximum_size(size)
+            .tightening_threshold(size)
+            .child(&editor_column)
+            .build();
         let editor_scroll = gtk::ScrolledWindow::builder()
-            .child(&widget)
+            .child(&editor_clamp)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
+        follow_column_width(&editor_clamp, &editor_scroll, gutters);
         if let Some(viewport) = editor_scroll.child().and_downcast::<gtk::Viewport>() {
             viewport.set_scroll_to_focus(false);
         }
-        let backlinks_list = gtk::ListBox::new();
-        backlinks_list.add_css_class("navigation-sidebar");
-        backlinks_list.set_selection_mode(gtk::SelectionMode::None);
-        let backlinks_heading = gtk::Label::builder()
-            .label("Linked from")
-            .xalign(0.0)
-            .css_classes(["caption-heading", "dim-label"])
-            .build();
-        let backlinks_panel = gtk::Box::builder()
-            .orientation(gtk::Orientation::Vertical)
-            .spacing(6)
-            .margin_bottom(12)
-            .margin_end(12)
-            .margin_start(12)
-            .margin_top(12)
-            .build();
-        backlinks_panel.append(&backlinks_heading);
-        backlinks_panel.append(
-            &gtk::ScrolledWindow::builder()
-                .child(&backlinks_list)
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .propagate_natural_height(true)
-                .vexpand(true)
-                .build(),
-        );
-        backlinks_panel.set_visible(false);
-        let backlinks = BottomPane::new(&editor_scroll, &backlinks_panel);
-        let project_pane = ProjectPane::new(&backlinks.widget);
-        project_pane.content.append(&work.header);
-        project_pane.content.append(&work.widget);
         let empty = adw::StatusPage::builder()
             .icon_name("accessories-text-editor-symbolic")
             .title(state.channel.display_name())
@@ -341,6 +351,7 @@ impl Window {
             .build();
         let stack = gtk::Stack::new();
         stack.add_named(&empty, Some("empty"));
+        stack.add_named(&workspace.overview, Some("tasks"));
         let media_image = gtk::Picture::builder()
             .can_shrink(true)
             .content_fit(gtk::ContentFit::Contain)
@@ -354,34 +365,41 @@ impl Window {
         let media_split = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
             .start_child(&media_pane)
-            .end_child(&project_pane.widget)
+            .end_child(&editor_scroll)
             .resize_end_child(false)
             .wide_handle(true)
             .build();
         stack.add_named(&media_split, Some("editor"));
         let content = adw::ToolbarView::new();
-        content.add_top_bar(&content_header);
         content.set_content(Some(&stack));
 
-        let split = SearchPane::new(&sidebar_box, &content, &sidebar_toggle);
         let chat = crate::chat::Chat::new(state.clone());
-        let panes = gtk::Paned::new(gtk::Orientation::Horizontal);
-        panes.set_start_child(Some(&split.widget));
-        panes.set_end_child(Some(chat.widget()));
-        panes.set_resize_end_child(false);
-        panes.set_shrink_end_child(false);
-        panes.set_shrink_start_child(false);
-        panes.set_position(720);
+        let split = SearchPane::new(&sidebar_box, &content, &sidebar_toggle);
+        let panes = gtk::Paned::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .start_child(&split.widget)
+            .end_child(chat.widget())
+            .resize_start_child(true)
+            .resize_end_child(false)
+            .shrink_start_child(false)
+            .shrink_end_child(false)
+            .wide_handle(true)
+            .build();
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&panes));
-        window.set_content(Some(&toasts));
+        let shell = adw::ToolbarView::new();
+        shell.add_top_bar(&content_header);
+        shell.add_top_bar(&workspace.views);
+        shell.set_content(Some(&toasts));
+        shell.add_bottom_bar(&workspace.footer);
+        window.set_content(Some(&shell));
 
         let this = Self(Rc::new(Inner {
             chat,
-            panes,
             chat_width: Cell::new(None),
             chat_width_restored: Cell::new(false),
             chat_width_timer: RefCell::default(),
+            panes,
             state,
             window,
             toasts,
@@ -389,7 +407,6 @@ impl Window {
             sidebar_split: split,
             spaces: RefCell::default(),
             last_space: Cell::new(None),
-            new_note_menu,
             quick_search,
             search,
             search_completion: SearchCompletion::new(),
@@ -403,22 +420,19 @@ impl Window {
             metadata_generation: Cell::new(0),
             drawing_generation: Cell::new(0),
             archive,
-            title,
             stack,
-            note_metadata,
-            backlinks,
+            note_properties: RefCell::default(),
+            backlinks_label,
             backlinks_panel,
             backlinks_list,
             backlink_rows: RefCell::default(),
             backlinks_generation: Cell::new(0),
             backlinks_restoring: Cell::new(false),
             editor_scroll,
-            project_pane,
             back: RefCell::default(),
             forward: RefCell::default(),
             back_button,
             forward_button,
-            open_file,
             media_image,
             media_notes_width: Cell::new(None),
             media_notes_write: Arc::default(),
@@ -431,23 +445,27 @@ impl Window {
             pdf_highlight: Cell::new(None),
             pdf_position_saved: RefCell::default(),
             status,
+            status_icon,
             editor: RefCell::default(),
             focus_body: Cell::new(false),
             widget,
             work,
+            workspace,
             body_timer: RefCell::default(),
         }));
-        this.connect(&new_note, &add_file, &delete);
+        this.connect(&new_note);
+        this.connect_workspace(&new_note);
         this.connect_quick_search();
         this.inner().search_completion.connect(&this);
         this.connect_search_sidebar();
         this.connect_search_pane();
-        this.connect_project_pane();
+        this.connect_chat_width();
         this.connect_work();
+        let w = this.clone();
+        this.inner().work.start_body.connect_clicked(move |_| w.inner().widget.start_work_body());
         this.inner().chat.connect(this.clone());
         let w = this.clone();
-        chat_toggle.connect_clicked(move |_| w.inner().chat.toggle());
-        this.connect_chat_width();
+        chat_toggle.connect_clicked(move |_| w.toggle_agent());
         this.connect_files();
         let widget = &this.inner().widget;
         widget.set_clipboard_state(this.inner().state.clone());
@@ -514,10 +532,7 @@ impl Window {
         });
     }
 
-    /// Gives the chat the width that the owner last chose on this machine each time it shows, or a
-    /// third of the window before they choose one, and saves the width when the owner moves the
-    /// divider. The chat keeps its width as the window resizes, so only moving the divider changes
-    /// it.
+    /// Restores the Agent pane's width after showing it and saves divider changes.
     fn connect_chat_width(&self) {
         let chat = self.inner().chat.widget();
         let w = self.clone();
@@ -548,6 +563,7 @@ impl Window {
             let width = core(async move { state.chat_width().await }).await;
             w.inner().chat_width.set(width.and_then(|width| i32::try_from(width).ok()));
             if w.inner().chat.widget().is_visible() {
+                w.inner().chat_width_restored.set(false);
                 w.restore_chat_width();
             }
         });
@@ -564,9 +580,8 @@ impl Window {
             if actual == 0 {
                 return glib::ControlFlow::Continue;
             }
-            // Until the owner chooses a width here, the chat takes a third of the window.
             let panes = &w.inner().panes;
-            let width = w.inner().chat_width.get().unwrap_or(panes.width() / 3);
+            let width = w.inner().chat_width.get().unwrap_or(CHAT_DEFAULT_WIDTH);
             panes.set_position(panes.position() + actual - width);
             w.inner().chat_width_restored.set(true);
             glib::ControlFlow::Break
@@ -591,7 +606,7 @@ impl Window {
         self.inner().toasts.add_toast(adw::Toast::new(text));
     }
 
-    fn connect(&self, new_note: &adw::SplitButton, add_file: &gtk::Button, delete: &gtk::Button) {
+    fn connect(&self, new_note: &gtk::Button) {
         let w = self.clone();
         self.inner().list.connect_row_activated(move |_, row| {
             let picked = w
@@ -613,19 +628,13 @@ impl Window {
             }
         });
         let w = self.clone();
-        add_file.connect_clicked(move |_| w.pick_files());
-        let w = self.clone();
-        delete.connect_clicked(move |_| w.delete_note());
-        let w = self.clone();
-        self.inner().archive.connect_clicked(move |button| {
+        self.inner().archive.connect_activate(move |action, _| {
             if let Some(editor) = w.inner().editor.borrow().as_ref() {
-                button.set_sensitive(false);
+                action.set_enabled(false);
                 let target = editor.archive_source.unwrap_or(editor.note);
                 w.set_note_archived_at(editor.space, target, editor.archive_source.is_none());
             }
         });
-        let w = self.clone();
-        self.inner().open_file.connect_clicked(move |_| w.open_file());
         let w = self.clone();
         self.inner().media_toggle.connect_clicked(move |_| w.toggle_media_notes());
         let w = self.clone();
@@ -639,35 +648,41 @@ impl Window {
                 .backlink_rows
                 .borrow()
                 .get(usize::try_from(row.index()).unwrap_or(usize::MAX))
-                .map(|(space, note, _)| (*space, *note));
+                .map(|link| (link.space, link.note));
             if let Some((space, note)) = picked {
                 w.open_note(space, note);
             }
         });
         let w = self.clone();
-        self.inner().backlinks.connect_resized(move |height| w.save_backlinks_height(height));
-        let w = self.clone();
         self.inner().window.connect_close_request(move |window| {
             w.save_search_pane();
-            w.save_project_pane();
+            w.save_chat_width();
             w.close_editor();
             window.set_visible(false);
             glib::Propagation::Stop
         });
         let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&self.inner().archive);
         for (name, handler) in [
-            ("add-machine", Self::add_machine as fn(&Self)),
+            ("copy-note-link", Self::copy_note_link as fn(&Self)),
+            ("delete-note", Self::delete_note),
             ("edit-space-dictionary", |w: &Self| w.spelling_dictionary(None)),
+            ("import-files", Self::pick_files),
             ("move-note", Self::move_note),
             ("move-notes", |w: &Self| crate::sharing::move_all(w, w.inner().state.clone())),
             ("new-project", |w: &Self| w.new_work(zib_core::schema::PROJECT)),
             ("new-space", Self::new_space),
             ("new-task", |w: &Self| w.new_work(zib_core::schema::TASK)),
+            ("note-properties", Self::open_note_properties),
+            ("open-file", Self::open_file),
             ("print", |w: &Self| w.print(false)),
             ("print-linked", |w: &Self| w.print(true)),
             ("rename-space", Self::rename_space),
             ("settings", |w: &Self| crate::settings::show(w, w.inner().state.clone())),
             ("share-space", |w: &Self| crate::sharing::share(w, w.inner().state.clone())),
+            ("sync-settings", |w: &Self| {
+                crate::settings::show_page(w, w.inner().state.clone(), "synchronization");
+            }),
             ("toggle-search", Self::toggle_search),
         ] {
             let action = gio::SimpleAction::new(name, None);
@@ -675,15 +690,6 @@ impl Window {
             action.connect_activate(move |_, _| handler(&w));
             actions.add_action(&action);
         }
-        let new_note_in = gio::SimpleAction::new("new-note-in", Some(glib::VariantTy::STRING));
-        let w = self.clone();
-        new_note_in.connect_activate(move |_, parameter| {
-            let space = parameter.and_then(glib::Variant::str).and_then(|s| Id::parse(s).ok());
-            if let Some(space) = space {
-                w.new_note(space);
-            }
-        });
-        actions.add_action(&new_note_in);
         self.connect_sort(&actions);
         self.inner().window.insert_action_group("win", Some(&actions));
         self.connect_navigation();
@@ -724,7 +730,18 @@ impl Window {
             if modifiers == gdk::ModifierType::CONTROL_MASK
                 && matches!(key, gdk::Key::o | gdk::Key::O)
             {
-                w.open_quick_search();
+                let followed = gtk::prelude::RootExt::focus(&w.inner().window)
+                    .and_downcast::<EditorWidget>()
+                    .is_some_and(|editor| editor.follow_link_at_caret());
+                if !followed {
+                    w.open_quick_search();
+                }
+                return glib::Propagation::Stop;
+            }
+            if modifiers == gdk::ModifierType::CONTROL_MASK
+                && matches!(key, gdk::Key::k | gdk::Key::K)
+            {
+                w.open_search(true);
                 return glib::Propagation::Stop;
             }
             // Ctrl+Tab shows the chat and moves into it, or hides it and returns to the note.
@@ -762,17 +779,79 @@ impl Window {
         self.inner().window.add_controller(buttons);
     }
 
-    /// Opens the note before the open one in the history, or with `back` false, the one after.
+    fn location(&self) -> Location {
+        let inner = self.inner();
+        if inner.workspace.showing_tasks.get() {
+            Location::Tasks(inner.workspace.task_view.get())
+        } else {
+            inner
+                .editor
+                .borrow()
+                .as_ref()
+                .map_or(Location::Empty, |editor| Location::Note(editor.space, editor.note))
+        }
+    }
+
+    fn record_navigation(&self, next: Location) {
+        let current = self.location();
+        let inner = self.inner();
+        let mut back = inner.back.borrow_mut();
+        if current == next
+            || (current == Location::Empty
+                && matches!(next, Location::Note(..))
+                && back.is_empty()
+                && inner.forward.borrow().is_empty())
+        {
+            return;
+        }
+        back.push(current);
+        if back.len() > 100 {
+            back.remove(0);
+        }
+        inner.forward.borrow_mut().clear();
+    }
+
+    fn visit(&self, next: Location) {
+        self.record_navigation(next);
+        self.show_location(next);
+    }
+
+    fn show_location(&self, next: Location) {
+        let inner = self.inner();
+        match next {
+            Location::Empty => {
+                inner.workspace.showing_tasks.set(false);
+                self.close_editor();
+                self.show_mode();
+            }
+            Location::Note(space, note) => {
+                let already_open = inner
+                    .editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|editor| (editor.space, editor.note) == (space, note));
+                if already_open {
+                    self.begin_open();
+                    if inner.workspace.showing_tasks.replace(false) {
+                        self.close_task_drawer();
+                    }
+                    self.show_mode();
+                } else {
+                    self.load_note(space, note);
+                }
+            }
+            Location::Tasks(view) => self.show_task_overview(view),
+        }
+        self.update_history();
+    }
+
     fn go(&self, back: bool) {
         let inner = self.inner();
         let (from, to) =
             if back { (&inner.back, &inner.forward) } else { (&inner.forward, &inner.back) };
         let Some(next) = from.borrow_mut().pop() else { return };
-        if let Some(open) = inner.editor.borrow().as_ref().map(|e| (e.space, e.note)) {
-            to.borrow_mut().push(open);
-        }
-        self.update_history();
-        self.load_note(next.0, next.1);
+        to.borrow_mut().push(self.location());
+        self.show_location(next);
     }
 
     fn update_history(&self) {
@@ -788,9 +867,10 @@ impl Window {
         let shows = |id: &Id| spaces.iter().any(|(s, _, hidden)| s == id && !hidden);
         let open = self.inner().editor.borrow().as_ref().map(|e| e.space);
         self.inner()
-            .last_space
-            .get()
+            .workspace
+            .scope()
             .filter(shows)
+            .or_else(|| self.inner().last_space.get().filter(shows))
             .or(open.filter(shows))
             .or_else(|| spaces.iter().find(|(_, _, hidden)| !hidden).map(|(id, _, _)| *id))
             .or_else(|| spaces.first().map(|(id, _, _)| *id))
@@ -802,25 +882,16 @@ impl Window {
         spaces.iter().filter(|(_, _, hidden)| !hidden).map(|(id, n, _)| (*id, n.clone())).collect()
     }
 
-    /// Refreshes the available spaces, new-note menu, saved searches, and results.
+    /// Refreshes the available spaces, saved searches, and results.
     fn reload_spaces(&self) {
         let w = self.clone();
         let state = self.inner().state.clone();
         glib::spawn_future_local(async move {
             let (spaces, last) =
                 core(async move { (state.space_list().await, state.last_space().await) }).await;
-            let menu = &w.inner().new_note_menu;
-            menu.remove_all();
-            menu.append(Some("New project"), Some("win.new-project"));
-            menu.append(Some("New standalone task"), Some("win.new-task"));
-            for (id, name, _) in &spaces {
-                menu.append(
-                    Some(&format!("New note in {name}")),
-                    Some(&format!("win.new-note-in('{id}')")),
-                );
-            }
             *w.inner().spaces.borrow_mut() = spaces;
             w.inner().last_space.set(last);
+            w.reload_space_picker();
             w.reload_saved_searches();
             w.refresh_search_completion();
             w.reload_notes();
@@ -846,6 +917,7 @@ impl Window {
             reader.refresh_highlights();
         }
         self.inner().chat.refresh_resources(self);
+        self.refresh_task_drawer_body(space);
         if !self.inner().spaces.borrow().iter().any(|(id, _, _)| *id == space) {
             self.reload_spaces();
             return;
@@ -923,7 +995,7 @@ impl Window {
             {
                 let action = if archived { "archive" } else { "restore" };
                 w.toast(&format!("Couldn't {action} the note: {error}"));
-                w.inner().archive.set_sensitive(true);
+                w.inner().archive.set_enabled(true);
             }
             w.reload_notes();
             w.refresh_note_metadata();
@@ -979,16 +1051,7 @@ impl Window {
     }
 
     fn open_note_direct_at_highlight(&self, space: Id, note: Id, highlight: Option<Id>) {
-        let open = self.inner().editor.borrow().as_ref().map(|e| (e.space, e.note));
-        if let Some(open) = open.filter(|&(_, open)| open != note) {
-            let mut back = self.inner().back.borrow_mut();
-            back.push(open);
-            // The history stops growing at a length nobody walks back through.
-            if back.len() > 100 {
-                back.remove(0);
-            }
-            self.inner().forward.borrow_mut().clear();
-        }
+        self.record_navigation(Location::Note(space, note));
         self.update_history();
         self.load_note_at_highlight(space, note, highlight);
     }
@@ -999,6 +1062,7 @@ impl Window {
     }
 
     fn load_note_at_highlight(&self, space: Id, note: Id, highlight: Option<Id>) {
+        self.inner().workspace.showing_tasks.set(false);
         self.close_editor();
         let session = self.inner().widget.session();
         let w = self.clone();
@@ -1039,17 +1103,18 @@ impl Window {
                 titles: titles.clone(),
                 cursors: None,
             });
-            w.inner().project_pane.show(zib_core::work::is_work(&loaded.type_name));
+            if !zib_core::work::is_work(&loaded.type_name) {
+                w.inner().workspace.last_note.set(Some((space, note)));
+            }
             let widget = &w.inner().widget;
+            widget.set_note_kind(&loaded.type_name);
             widget.set_editor(Some(zib_core::editor::Editor::new(body)));
+            w.inner().editor_scroll.vadjustment().set_value(0.0);
             widget.set_titles(titles);
             w.show_archive_state(archive_source);
-            w.show_note_metadata(fields);
+            w.update_note_properties(fields);
             w.refresh_images(false);
-            w.inner().open_file.set_visible(matches!(
-                loaded.type_name.as_str(),
-                schema::FILE | schema::IMAGE | schema::PDF
-            ));
+            w.clear_breadcrumb();
             w.update_title();
             w.show_mode();
             w.set_media_source(media);
@@ -1114,7 +1179,7 @@ impl Window {
                 && w.inner().metadata_generation.get() == generation
             {
                 w.show_archive_state(archive_source);
-                w.show_note_metadata(fields);
+                w.update_note_properties(fields);
                 w.set_media_source(media);
             }
         });
@@ -1122,110 +1187,23 @@ impl Window {
 
     fn show_archive_state(&self, source: Option<Id>) {
         let inner = self.inner();
-        let Some(note) = inner.editor.borrow_mut().as_mut().map(|editor| {
-            editor.archive_source = source;
-            editor.note
-        }) else {
-            return;
+        let mut open = inner.editor.borrow_mut();
+        let Some(editor) = open.as_mut() else { return };
+        editor.archive_source = source;
+        let label = match source {
+            None => "Archive",
+            Some(id) if id == editor.note => "Restore",
+            Some(_) => "Restore series",
         };
-        let (label, tooltip) = match source {
-            None => ("Archive", "Archive the note"),
-            Some(id) if id == note => ("Restore", "Restore the archived note"),
-            Some(_) => ("Restore series", "Restore the archived recurring series"),
-        };
-        inner.archive.set_label(label);
-        inner.archive.set_tooltip_text(Some(tooltip));
-        inner.archive.set_visible(true);
-        inner.archive.set_sensitive(true);
-    }
-
-    fn show_note_metadata(&self, fields: Vec<(String, Value)>) {
-        let details = &self.inner().note_metadata;
-        let mut editor = self.inner().editor.borrow_mut();
-        let Some(editor) = editor.as_mut() else { return };
-        if editor.fields == fields && details.popover().is_some() {
-            return;
-        }
-        editor.fields = fields;
-        let fields = &editor.fields;
-        let work = matches!(editor.type_name.as_str(), "project" | "task");
-        let note_id = Value::Text(editor.note.to_string());
-        let mut entries: Vec<_> = fields
-            .iter()
-            .filter(|(name, value)| {
-                !(matches!(name.as_str(), "file" | "text" | "thumbnail")
-                    || (work
-                        && name == "status"
-                        && matches!(value, Value::Choice(status) if status == "none")))
-            })
-            .map(|(name, value)| (name.as_str(), value))
-            .collect();
-        entries.push(("id", &note_id));
-        entries.sort_unstable_by_key(|(name, _)| *name);
-        let rows = gtk::Grid::builder()
-            .column_spacing(16)
-            .row_spacing(8)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(12)
-            .margin_bottom(12)
-            .build();
-        let mut labels = Vec::with_capacity(entries.len());
-        for (row, (name, value)) in (0..).zip(entries) {
-            let key = gtk::Label::builder()
-                .label(name)
-                .max_width_chars(24)
-                .valign(gtk::Align::Start)
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .xalign(0.0)
-                .build();
-            key.add_css_class("heading");
-            rows.attach(&key, 0, row, 1, 1);
-            let label = gtk::Label::builder()
-                .hexpand(true)
-                .label(field_text(value))
-                .max_width_chars(64)
-                .selectable(true)
-                .valign(gtk::Align::Start)
-                .wrap(true)
-                .wrap_mode(gtk::pango::WrapMode::WordChar)
-                .xalign(0.0)
-                .build();
-            if let Value::Text(url) = value
-                && zib_core::web_clip::source_url(url).is_some()
-            {
-                let url = escape(url);
-                label.set_markup(&format!("<a href=\"{url}\">{url}</a>"));
-            }
-            rows.attach(&label, 1, row, 1, 1);
-            labels.push(label);
-        }
-        let scroll = gtk::ScrolledWindow::builder()
-            .child(&rows)
-            .focusable(true)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .max_content_height(360)
-            .propagate_natural_height(true)
-            .propagate_natural_width(true)
-            .width_request(420)
-            .build();
-        scroll.connect_map(move |scroll| {
-            // Keep the popover's initial focus off the selectable text.
-            scroll.grab_focus();
-            for label in &labels {
-                label.select_region(0, 0);
-            }
-        });
-        if let Some(popover) = details.popover() {
-            popover.set_child(Some(&scroll));
-        } else {
-            details.set_popover(Some(&gtk::Popover::builder().child(&scroll).build()));
-        }
-        details.set_visible(true);
+        let file = matches!(editor.type_name.as_str(), schema::FILE | schema::IMAGE | schema::PDF);
+        inner.workspace.set_note_actions(file, label);
+        inner.archive.set_enabled(true);
     }
 
     fn update_title(&self) {
+        if self.inner().workspace.showing_tasks.get() {
+            return;
+        }
         let editor = self.inner().editor.borrow();
         let Some(editor) = editor.as_ref() else { return };
         let text = self.inner().widget.text().unwrap_or_default();
@@ -1236,11 +1214,11 @@ impl Window {
             })
         });
         let shown = if title.is_empty() { "Untitled".to_owned() } else { title.plain };
-        self.inner().title.set_title(&shown);
-        self.inner().title.set_subtitle(if self.inner().widget.is_live() {
+        self.inner().window.set_title(Some(&shown));
+        self.inner().workspace.editor_status.set_label(if self.inner().widget.is_live() {
             "Editing live"
         } else {
-            ""
+            "Auto-save on"
         });
     }
 
@@ -1249,6 +1227,7 @@ impl Window {
         if self.inner().editor.borrow().is_none() {
             return;
         }
+        self.update_work_body_action();
         self.update_title();
         self.refresh_link_titles();
         self.refresh_images(false);
@@ -1384,17 +1363,17 @@ impl Window {
 
     /// Reports pending metadata and ends the note's live sessions.
     fn close_editor(&self) {
-        self.save_project_pane();
-        self.inner().project_pane.show(false);
+        self.close_task_drawer();
         self.save_task_titles();
         self.inner().work.header.set_visible(false);
+        self.inner().work.filters.set_visible(false);
         self.inner().work.widget.set_visible(false);
         self.begin_open();
         self.inner().label_generation.set(self.inner().label_generation.get().wrapping_add(1));
         self.inner().drawing_generation.set(self.inner().drawing_generation.get().wrapping_add(1));
         self.report_body_edited();
         self.inner().widget.set_editor(None);
-        self.inner().archive.set_visible(false);
+        self.inner().archive.set_enabled(false);
         if let Some(editor) = self.inner().editor.borrow_mut().take() {
             let state = self.inner().state.clone();
             let (space, note) = (editor.space, editor.note);
@@ -1402,18 +1381,20 @@ impl Window {
                 core(async move { state.close_note(space, note).await }).await;
             });
         }
-        self.inner().open_file.set_visible(false);
         self.inner().pdf_highlight.set(None);
         self.set_media_source(None);
         let inner = self.inner();
         inner.backlinks_generation.set(inner.backlinks_generation.get().wrapping_add(1));
         inner.backlinks_restoring.set(false);
+        inner.backlinks_panel.set_expanded(false);
         inner.backlinks_panel.set_visible(false);
         inner.backlinks_list.remove_all();
         inner.backlink_rows.borrow_mut().clear();
-        self.inner().note_metadata.popdown();
-        self.inner().note_metadata.set_visible(false);
-        self.inner().note_metadata.set_popover(None::<&gtk::Popover>);
+        inner.workspace.note_menu.popdown();
+        let properties = inner.note_properties.borrow().clone();
+        if let Some(dialog) = properties {
+            dialog.close();
+        }
     }
 
     /// Another machine's change or cursor arrived while the note is open.
@@ -1466,6 +1447,7 @@ impl Window {
     /// Reads imported edits from the shared body without replacing the owner's editor state.
     fn refresh_open(&self) {
         self.inner().widget.refresh();
+        self.update_work_body_action();
         self.inner().widget.refresh_spelling();
         self.update_title();
         self.refresh_link_titles();
@@ -1492,6 +1474,7 @@ impl Window {
                         w.open_note(space, note);
                     } else if w.inner().editor.borrow().as_ref().is_some_and(|e| e.space == space) {
                         w.inner().widget.refresh();
+                        w.update_work_body_action();
                         w.inner().widget.refresh_spelling();
                     }
                 }
@@ -1526,6 +1509,7 @@ impl Window {
 
     /// Sends the owner's actual Loro selection to machines editing the same note.
     fn cursor_moved(&self) {
+        self.update_work_body_action();
         let editor = self.inner().editor.borrow();
         let Some(editor) = editor.as_ref() else { return };
         if let Some(sender) = &editor.cursors
@@ -1548,8 +1532,25 @@ impl Window {
 
     /// Shows the editor, or the empty page when no note is open.
     fn show_mode(&self) {
-        let open = self.inner().editor.borrow().is_some();
-        self.inner().stack.set_visible_child_name(if open { "editor" } else { "empty" });
+        self.update_history();
+        let inner = self.inner();
+        let overview = inner.workspace.showing_tasks.get();
+        let open = inner.editor.borrow();
+        inner.stack.set_visible_child_name(if overview {
+            "tasks"
+        } else if open.is_some() {
+            "editor"
+        } else {
+            "empty"
+        });
+        inner
+            .workspace
+            .update_view(overview, open.as_ref().map(|editor| editor.type_name.as_str()));
+        if overview || open.is_none() {
+            inner.window.set_title(Some(&inner.state.channel.title()));
+        } else {
+            self.update_title();
+        }
     }
 
     /// Adds files dropped on the editor as notes. The widget handles image clipboard input.
@@ -1568,7 +1569,7 @@ impl Window {
     fn pick_files(&self) {
         let w = self.clone();
         glib::spawn_future_local(async move {
-            let dialog = gtk::FileDialog::builder().title("Add files").modal(true).build();
+            let dialog = gtk::FileDialog::builder().title("Import files").modal(true).build();
             if let Ok(files) = dialog.open_multiple_future(Some(&w.inner().window)).await {
                 let files: Vec<gio::File> = (0..files.n_items())
                     .filter_map(|i| files.item(i).and_then(|o| o.downcast::<gio::File>().ok()))
@@ -1985,20 +1986,39 @@ impl Window {
         glib::spawn_future_local(async move {
             let (sources, height) = core(async move {
                 let sources = state.backlinks(note);
-                let ids: Vec<Id> = sources.iter().map(|(_, id)| *id).collect();
+                let mut ids: BTreeSet<Id> = sources.iter().map(|(_, id)| *id).collect();
+                let mut excerpts = Vec::with_capacity(sources.len());
+                for (space, id) in sources {
+                    let line = state
+                        .note(space, id)
+                        .await
+                        .ok()
+                        .and_then(|item| backlink_line(&item.body, note).map(str::to_owned));
+                    if let Some(line) = &line {
+                        ids.extend(
+                            body::wikilinks(line)
+                                .into_iter()
+                                .filter(|link| link.label.is_none())
+                                .map(|link| link.target),
+                        );
+                    }
+                    excerpts.push((space, id, line));
+                }
+                let ids: Vec<_> = ids.into_iter().collect();
                 let titles = state.titles(&ids).await;
                 let height = if restore { state.backlinks_height(space, note).await } else { None };
-                let sources = sources
-                    .into_iter()
-                    .map(|(space, id)| {
-                        let title =
-                            titles.get(&id).map(|t| body::plain_text(t)).unwrap_or_default();
-                        let title =
-                            if title.trim().is_empty() { "Untitled".to_owned() } else { title };
-                        (space, id, title)
-                    })
-                    .collect::<Vec<_>>();
-                (sources, height)
+                let mut links = Vec::with_capacity(excerpts.len());
+                for (space, id, line) in excerpts {
+                    let title = titles.get(&id).map(|t| body::plain_text(t)).unwrap_or_default();
+                    let title = if title.trim().is_empty() { "Untitled".to_owned() } else { title };
+                    let preview =
+                        line.map_or_else(String::new, |line| backlink_preview(&line, &titles));
+                    links.push(Backlink { note: id, preview, space, title });
+                }
+                links.sort_by(|a, b| {
+                    Sort::compare_titles(&a.title, &b.title).then_with(|| a.note.cmp(&b.note))
+                });
+                (links, height)
             })
             .await;
             if w.inner().backlinks_generation.get() != generation {
@@ -2006,40 +2026,27 @@ impl Window {
             }
             let inner = w.inner();
             inner.backlinks_restoring.set(false);
-            // The note keeps two lines of text in view, however far the owner moves the divider.
-            inner.editor_scroll.set_min_content_height(inner.widget.lines_height(2));
             // Filling the list again only when it changes keeps where the owner scrolled it.
             if *inner.backlink_rows.borrow() != sources {
                 inner.backlinks_list.remove_all();
-                for (_, _, title) in &sources {
-                    let row =
-                        adw::ActionRow::builder().title(escape(title)).activatable(true).build();
+                for link in &sources {
+                    let row = adw::ActionRow::builder()
+                        .title(escape(&link.title))
+                        .subtitle(escape(&link.preview))
+                        .activatable(true)
+                        .css_classes(["zib-backlink"])
+                        .build();
                     inner.backlinks_list.append(&row);
                 }
                 inner.backlinks_panel.set_visible(!sources.is_empty());
+                inner.backlinks_label.set_label(&format!("Linked from · {}", sources.len()));
+                if sources.is_empty() {
+                    inner.backlinks_panel.set_expanded(false);
+                }
                 *inner.backlink_rows.borrow_mut() = sources;
             }
-            if restore {
-                inner.backlinks.show(height);
-            } else {
-                inner.backlinks.update();
-            }
-        });
-    }
-
-    /// Keeps the height the owner gave the open note's backlinks pane, or forgets it when they
-    /// unpin it.
-    fn save_backlinks_height(&self, height: Option<i32>) {
-        let Some((space, note)) = self.inner().editor.borrow().as_ref().map(|e| (e.space, e.note))
-        else {
-            return;
-        };
-        let w = self.clone();
-        let state = self.inner().state.clone();
-        glib::spawn_future_local(async move {
-            let saved = core(async move { state.set_backlinks_height(space, note, height).await });
-            if let Err(error) = saved.await {
-                w.toast(&format!("Couldn't keep the backlinks height: {error}"));
+            if restore && height.is_some() && inner.backlinks_panel.is_visible() {
+                inner.backlinks_panel.set_expanded(true);
             }
         });
     }
@@ -2078,10 +2085,6 @@ impl Window {
         }
     }
 
-    fn add_machine(&self) {
-        crate::adding::show(self, self.inner().state.clone());
-    }
-
     /// Moves the open note to another space, once its pending edits are in the document.
     fn move_note(&self) {
         self.report_body_edited();
@@ -2096,8 +2099,11 @@ impl Window {
     pub fn notes_moved(&self, from: Id, to: Id, notes: &[Id]) {
         for history in [&self.inner().back, &self.inner().forward] {
             for entry in history.borrow_mut().iter_mut() {
-                if entry.0 == from && notes.contains(&entry.1) {
-                    entry.0 = to;
+                if let Location::Note(space, note) = entry
+                    && *space == from
+                    && notes.contains(note)
+                {
+                    *space = to;
                 }
             }
         }
@@ -2116,7 +2122,7 @@ impl Window {
         let editor = self.inner().editor.borrow();
         Some(zib_core::agent::Context {
             id: editor.as_ref()?.note,
-            title: self.inner().title.title().to_string(),
+            title: self.inner().window.title().unwrap_or_default().to_string(),
         })
     }
 
@@ -2217,7 +2223,7 @@ impl Window {
         self.reload_notes();
     }
 
-    /// Shows the sync status in the header, every few seconds.
+    /// Shows the sync status in the footer, every few seconds.
     fn watch_status(&self) {
         let w = self.clone();
         glib::spawn_future_local(async move {
@@ -2226,7 +2232,7 @@ impl Window {
                 let status = core(async move { state.status().await }).await;
                 let (icon, text, class) = match status {
                     SyncState::Synced => {
-                        ("emblem-ok-symbolic", "Every machine has every change", "success")
+                        ("view-refresh-symbolic", "Every machine has every change", "success")
                     }
                     SyncState::PartlySynced => {
                         ("emblem-synchronizing-symbolic", "Some machines lack changes", "warning")
@@ -2238,7 +2244,7 @@ impl Window {
                     ),
                 };
                 let button = &w.inner().status;
-                button.set_icon_name(icon);
+                w.inner().status_icon.set_icon_name(Some(icon));
                 button.set_tooltip_text(Some(text));
                 for name in ["success", "warning", "error"] {
                     button.remove_css_class(name);
@@ -2248,6 +2254,59 @@ impl Window {
             }
         });
     }
+}
+
+fn column_size(window_width: i32, gutters: i32) -> i32 {
+    window_width * 3 / 5 + gutters
+}
+
+fn follow_column_width(clamp: &adw::Clamp, scroll: &gtk::ScrolledWindow, gutters: i32) {
+    clamp.connect_map(move |clamp| update_column_width(clamp, gutters));
+    scroll.hadjustment().connect_page_size_notify(glib::clone!(
+        #[weak]
+        clamp,
+        move |_| update_column_width(&clamp, gutters)
+    ));
+}
+
+fn update_column_width(clamp: &adw::Clamp, gutters: i32) {
+    let clamp = clamp.downgrade();
+    // The viewport can announce a resize during allocation. Set the next request after it finishes.
+    glib::idle_add_local_once(move || {
+        let Some(clamp) = clamp.upgrade() else { return };
+        let Some(window) = clamp.root().and_downcast::<gtk::Window>() else { return };
+        if window.width() > 0 {
+            let size = column_size(window.width(), gutters);
+            if clamp.maximum_size() != size {
+                clamp.set_maximum_size(size);
+                clamp.set_tightening_threshold(size);
+            }
+        }
+    });
+}
+
+fn backlink_line(markdown: &str, target: Id) -> Option<&str> {
+    let id = target.to_string();
+    markdown.lines().find(|line| line.contains(&id))
+}
+
+fn backlink_preview(line: &str, titles: &HashMap<Id, String>) -> String {
+    let mut content = line.to_owned();
+    for link in body::wikilinks(line).into_iter().rev() {
+        let label = link.label.unwrap_or_else(|| match titles.get(&link.target) {
+            Some(title) if body::plain_text(title).trim().is_empty() => "Untitled".to_owned(),
+            Some(title) => title.clone(),
+            None => link.target.to_string(),
+        });
+        content.replace_range(link.range, &label);
+    }
+    let plain = body::plain_text(&content);
+    let mut characters = plain.trim().chars();
+    let mut excerpt: String = characters.by_ref().take(180).collect();
+    if characters.next().is_some() {
+        excerpt.push('…');
+    }
+    excerpt
 }
 
 /// Receives the next live event from the core's channel, on GTK's main loop.

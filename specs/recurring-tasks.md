@@ -226,4 +226,10 @@ occurrence. In sequential modes, an archived open cycle stays at its position un
 restores, completes, or skips it. Archive state never records an outcome. The
 [work specification](projects-and-tasks.md#archived-work) defines how archive state affects dates.
 
+## Recurring work in the desktop editor
+
+The recurrence controls appear with the other work fields below the title. Occurrence history and
+subtasks follow the body in the same scroll area. The completion and skip actions remain available
+for the current occurrence.
+
 [decision]: ../decisions/ZIB0028-recurring-tasks.md

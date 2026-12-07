@@ -132,8 +132,8 @@ fn request_quit(app: adw::Application, window: Option<Window>) {
                 window.toast("Finish or cancel the task title edit before quitting");
                 return;
             }
+            window.finish_task_drawer().await;
             window.finish_search_pane().await;
-            window.finish_project_pane().await;
             window.finish_pdf_reading_position().await;
             window.finish_media_notes().await;
         }

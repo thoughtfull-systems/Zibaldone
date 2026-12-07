@@ -151,3 +151,20 @@ than one space and shows only one in the note list, Linux uses the shown space. 
 destination picker lists every space. A pending archive keeps its recorded destination.
 
 The sidebar displays clickable source links with web search tool activity.
+
+## Saving desktop settings
+
+The desktop saves valid agent preferences after a short pause in editing. Closing Settings submits
+pending valid changes. It displays a validation message for an invalid prompt note identifier.
+
+## Agent in the shared sidebar
+
+The desktop opens the agent in the same left pane as search results. It takes its width from the
+search sidebar layout. The older `chat-width` field remains in the machine configuration for
+compatibility.
+
+## Independent desktop panes
+
+The Linux desktop opens Agent on the right. It can remain open while search results are visible on
+the left. Each pane has its own toggle and divider. The Agent pane uses the machine's existing
+`chat-width` setting, with a default width of 320 logical pixels.

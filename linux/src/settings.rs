@@ -1,8 +1,9 @@
 //! The Settings screen for agent and synchronization preferences.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::glib;
@@ -90,6 +91,10 @@ pub(crate) async fn load_models(picker: &ModelPicker, key: String) -> Result<(),
 // Build the preference controls and their handlers together, as in the main window.
 #[allow(clippy::too_many_lines)]
 pub fn show(window: &Window, state: Arc<State>) {
+    show_page(window, state, "agent");
+}
+
+pub fn show_page(window: &Window, state: Arc<State>, page_name: &'static str) {
     let window = window.clone();
     glib::spawn_future_local(async move {
         let settings = core({
@@ -166,49 +171,121 @@ pub fn show(window: &Window, state: Arc<State>) {
                 w.toast("Choose a prompt note first");
             }
         });
-        let save =
-            gtk::Button::builder().label("Save").halign(gtk::Align::End).margin_top(12).build();
-        save.add_css_class("suggested-action");
-        let saving = Rc::new(Cell::new(false));
-        let (w, closing, saving_state) = (window.clone(), dialog.downgrade(), state.clone());
-        save.connect_clicked(move |_| {
-            if saving.replace(true) {
-                return;
-            }
-            let note = prompt.text();
-            let prompt_note = if note.trim().is_empty() {
-                None
-            } else if let Ok(id) = Id::parse(note.trim()) {
-                Some(id)
-            } else {
-                w.toast("The system prompt needs a valid note ID");
-                saving.set(false);
-                return;
-            };
-            let settings = Settings {
-                api_key: key.text().trim().into(),
-                model: selected_model(&model),
-                system_prompt_note: prompt_note,
-            };
-            let (state, w, closing, saving) =
-                (saving_state.clone(), w.clone(), closing.clone(), saving.clone());
-            glib::spawn_future_local(async move {
-                match core(async move { state.set_agent_settings(settings).await }).await {
-                    Ok(()) => {
-                        if let Some(dialog) = closing.upgrade() {
-                            dialog.close();
-                        }
-                    }
-                    Err(error) => w.toast(&format!("Couldn't save Settings: {error}")),
-                }
-                saving.set(false);
-            });
-        });
-        group.add(&save);
+        let status = gtk::Label::builder()
+            .label("Changes save automatically.")
+            .xalign(0.0)
+            .wrap(true)
+            .margin_top(12)
+            .css_classes(["dim-label"])
+            .build();
+        group.add(&status);
+        connect_agent_settings(&dialog, &window, state.clone(), &key, &model, &prompt, &status);
         page.add(&group);
         dialog.add(&page);
         dialog.add(&crate::synchronization::page(&dialog, &window, state));
+        dialog.set_visible_page_name(page_name);
         dialog.present(Some(&window.gtk_window()));
+    });
+}
+
+/// Debounce text entry and serialize writes so an older draft can't replace a newer one.
+fn connect_agent_settings(
+    dialog: &adw::PreferencesDialog,
+    window: &Window,
+    state: Arc<State>,
+    key: &adw::PasswordEntryRow,
+    model: &ModelPicker,
+    prompt: &adw::EntryRow,
+    status: &gtk::Label,
+) {
+    let (send, receive) = async_channel::unbounded::<Settings>();
+    let w = window.clone();
+    let feedback = status.downgrade();
+    glib::spawn_future_local(async move {
+        while let Ok(mut settings) = receive.recv().await {
+            while let Ok(newest) = receive.try_recv() {
+                settings = newest;
+            }
+            let state = state.clone();
+            let saved = core(async move { state.set_agent_settings(settings).await }).await;
+            if let Err(error) = &saved {
+                w.toast(&format!("Couldn't save settings: {error}"));
+            }
+            if receive.is_empty()
+                && let Some(feedback) = feedback.upgrade()
+                && feedback.label() == "Saving…"
+            {
+                feedback.set_label(if saved.is_ok() { "Saved" } else { "Couldn't save settings" });
+            }
+        }
+    });
+
+    let timer = Rc::new(RefCell::new(None::<glib::SourceId>));
+    let model = model.entry.clone();
+    let read = Rc::new(glib::clone!(
+        #[weak]
+        key,
+        #[weak]
+        prompt,
+        #[weak]
+        model,
+        #[weak]
+        status,
+        #[upgrade_or]
+        None,
+        move || {
+            let text = prompt.text();
+            let system_prompt_note = if text.trim().is_empty() {
+                None
+            } else if let Ok(id) = Id::parse(text.trim()) {
+                Some(id)
+            } else {
+                status.set_label("Choose a valid system prompt note.");
+                return None;
+            };
+            status.set_label("Saving…");
+            Some(Settings {
+                api_key: key.text().trim().into(),
+                model: model.text().trim().into(),
+                system_prompt_note,
+            })
+        }
+    ));
+    let enqueue = Rc::new({
+        let read = read.clone();
+        let send = send.clone();
+        move || {
+            if let Some(settings) = read() {
+                let _ = send.try_send(settings);
+            }
+        }
+    });
+    let changed = Rc::new({
+        let timer = timer.clone();
+        let enqueue = enqueue.clone();
+        move || {
+            if let Some(previous) = timer.take() {
+                previous.remove();
+            }
+            let pending = timer.clone();
+            let enqueue = enqueue.clone();
+            *timer.borrow_mut() =
+                Some(glib::timeout_add_local_once(Duration::from_millis(400), move || {
+                    pending.take();
+                    enqueue();
+                }));
+        }
+    });
+    let update = changed.clone();
+    key.connect_changed(move |_| update());
+    let update = changed.clone();
+    prompt.connect_changed(move |_| update());
+    model.connect_changed(move |_| changed());
+    dialog.connect_closed(move |_| {
+        if let Some(pending) = timer.take() {
+            pending.remove();
+            enqueue();
+        }
     });
 }
 

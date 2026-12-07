@@ -75,11 +75,32 @@ impl TurnView {
     }
 }
 
+fn agent_heading(root: &adw::ToolbarView) -> gtk::Box {
+    let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    header.add_css_class("zib-agent-heading");
+    let agent = gtk::Label::new(Some("Agent"));
+    agent.add_css_class("heading");
+    agent.set_hexpand(true);
+    agent.set_xalign(0.0);
+    header.append(&agent);
+    let close = gtk::Button::from_icon_name("window-close-symbolic");
+    close.add_css_class("flat");
+    close.set_tooltip_text(Some("Close Agent"));
+    header.append(&close);
+    close.connect_clicked(glib::clone!(
+        #[weak]
+        root,
+        move |_| root.set_visible(false)
+    ));
+    header
+}
+
 impl Chat {
     pub fn new(state: Arc<State>) -> Self {
         let root = adw::ToolbarView::new();
         root.add_css_class("zib-sidebar");
-        root.set_width_request(320);
+        root.add_css_class("zib-agent-pane");
+        root.set_width_request(234);
         root.set_visible(false);
         let title = gtk::Button::with_label("New chat");
         if let Some(label) = title.child().and_downcast::<gtk::Label>() {
@@ -90,12 +111,7 @@ impl Chat {
         title.set_tooltip_text(Some("Rename this chat"));
         let new = gtk::Button::from_icon_name("list-add-symbolic");
         new.set_tooltip_text(Some("Archive this chat and start a new one"));
-        let header = adw::HeaderBar::new();
-        header.set_show_end_title_buttons(false);
-        header.set_show_start_title_buttons(false);
-        header.set_title_widget(Some(&title));
-        header.pack_start(&new);
-        root.add_top_bar(&header);
+        root.add_top_bar(&agent_heading(&root));
         let model = model_picker();
         let history = gtk::Box::new(gtk::Orientation::Vertical, 16);
         let scroll = gtk::ScrolledWindow::builder()
@@ -135,6 +151,13 @@ impl Chat {
             .margin_start(12)
             .margin_top(12)
             .build();
+        let conversation = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        title.set_hexpand(true);
+        title.set_halign(gtk::Align::Start);
+        new.add_css_class("flat");
+        conversation.append(&title);
+        conversation.append(&new);
+        content.append(&conversation);
         content.append(&model.widget);
         content.append(&scroll);
         content.append(&message);
@@ -231,19 +254,15 @@ impl Chat {
         settings.set_tooltip_text(Some("Agent settings"));
         let refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
         refresh.set_tooltip_text(Some("Load models from OpenAI"));
-        let hide = gtk::Button::from_icon_name("sidebar-hide-symbolic");
-        hide.set_tooltip_text(Some("Hide chat"));
-        let tools = adw::HeaderBar::new();
-        tools.set_show_start_title_buttons(false);
-        tools.set_show_end_title_buttons(false);
-        tools.pack_start(&settings);
-        tools.pack_start(&refresh);
-        tools.pack_end(&hide);
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        tools.add_css_class("zib-agent-tools");
+        for button in [&settings, &refresh] {
+            button.add_css_class("flat");
+            tools.append(button);
+        }
         self.0.root.add_bottom_bar(&tools);
         let (w, state) = (window.clone(), self.0.state.clone());
         settings.connect_clicked(move |_| crate::settings::show(&w, state.clone()));
-        let chat = self.clone();
-        hide.connect_clicked(move |_| chat.0.root.set_visible(false));
         let (chat, w) = (self.clone(), window.clone());
         refresh.connect_clicked(move |button| {
             button.set_sensitive(false);

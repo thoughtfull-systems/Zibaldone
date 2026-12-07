@@ -425,7 +425,13 @@ impl Space {
 
     /// A note's body for an editor to change directly, which records the note as open.
     pub fn open_body(&mut self, id: Id) -> Result<crate::editor::Body> {
+        let body = self.body_for_editing(id)?;
         self.open_note(id);
+        Ok(body)
+    }
+
+    /// A shared body for a short edit without starting an open-note session.
+    pub fn body_for_editing(&self, id: Id) -> Result<crate::editor::Body> {
         Ok(crate::editor::Body { doc: self.doc.clone(), note: Some(id), text: self.body(id)? })
     }
 

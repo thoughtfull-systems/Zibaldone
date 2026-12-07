@@ -20,54 +20,68 @@ struct DatePicker {
 }
 
 impl Window {
-    pub(super) fn work_controls(&self, space: Id, item: &Item, tree: &Tree) -> gtk::Grid {
+    pub(super) fn work_controls(
+        &self,
+        space: Id,
+        item: &Item,
+        tree: &Tree,
+        containing_project: Option<Id>,
+        completion: Option<&gtk::CheckButton>,
+    ) -> gtk::Box {
         style();
-        let grid = gtk::Grid::builder().column_spacing(12).row_spacing(4).build();
-        grid.add_css_class("zib-work-fields");
+        let fields = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        let ribbon = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        ribbon.add_css_class("zib-work-fields");
+        fields.append(
+            &gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Automatic)
+                .vscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .child(&ribbon)
+                .build(),
+        );
         let id = item.note.id;
-        let mut fields: Vec<(&str, gtk::Widget)> = Vec::new();
-        if !tree.series.contains(&id)
-            && (!item.note.is_task_occurrence()
-                || tree.occurrences.get(&id).is_some_and(|row| row.superseded_on.is_none()))
-        {
-            let control = if let Some(occurrence) = tree.occurrences.get(&id) {
-                self.occurrence_completion(space, item, occurrence).upcast()
-            } else {
-                self.completion(space, item).upcast()
-            };
-            fields.push(("Completed", control));
+        let project = item.note.type_name == schema::PROJECT;
+        if let Some(completion) = completion {
+            ribbon.append(completion);
         }
-        let status = if item.note.type_name == schema::PROJECT {
+        if !item.archived {
+            for field in ["scheduled-on", "due-on"] {
+                ribbon.append(&self.date_control(space, item, tree, field, false));
+            }
+        }
+        let status: gtk::Widget = if project {
             self.project_status_control(space, id, tree).upcast()
         } else {
-            self.work_status_button(space, id, tree, false).upcast()
-        };
-        fields.push(("Status", status));
-        if !item.archived {
-            fields.extend([
-                (
-                    "Scheduled date",
-                    self.date_control(space, item, tree, "scheduled-on", false).upcast(),
-                ),
-                ("Due date", self.date_control(space, item, tree, "due-on", false).upcast()),
-            ]);
-        }
-        fields.push(("Parent", self.parent_control(space, item, tree).upcast()));
-        if item.note.type_name == schema::TASK && !item.note.is_task_occurrence() {
-            fields.push(("Recurrence", self.recurrence_control(space, id, tree).upcast()));
-        }
-        for (row, (label, control)) in (0..).zip(fields) {
-            let label = gtk::Label::builder().label(label).xalign(1.0).build();
-            label.add_css_class("zib-work-field-name");
-            grid.attach(&label, 0, row, 1, 1);
-            let cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            cell.set_hexpand(true);
-            cell.set_valign(gtk::Align::Center);
+            let control = self.work_status_button(space, id, tree, false);
             control.add_css_class("zib-work-field-control");
-            cell.append(&control);
-            grid.attach(&cell, 1, row, 1, 1);
+            control.set_always_show_arrow(true);
+            control.upcast()
+        };
+        ribbon.append(&status);
+        if containing_project.is_some_and(|project| item.parent == Some(project)) {
+            if !item.note.is_task_occurrence() {
+                ribbon.append(&self.parent_picker(space, item));
+            }
+        } else {
+            ribbon.append(&self.parent_control(space, item, tree));
         }
-        grid
+        if item.note.type_name == schema::TASK && !item.note.is_task_occurrence() {
+            let recurrence = self.recurrence_control(space, id, tree);
+            recurrence.add_css_class("zib-work-field-control");
+            if tree.series.contains(&id) {
+                recurrence.set_halign(gtk::Align::Start);
+                fields.append(&recurrence);
+            } else {
+                ribbon.append(&recurrence);
+            }
+        }
+        if let Some(occurrence) = tree.occurrences.get(&id)
+            && occurrence.superseded_on.is_none()
+        {
+            fields.append(&self.occurrence_completion(space, item, occurrence));
+        }
+        fields
     }
 
     pub(in crate::window) fn work_details(&self, space: Id, item: &Item, tree: &Tree) -> gtk::Box {
@@ -107,8 +121,12 @@ impl Window {
     ) -> gtk::MenuButton {
         let date = tree.date(item.note.id, field);
         let name = if field == "due-on" { "Due" } else { "Scheduled" };
-        let value = date.as_ref().map_or("No date", |d| d.value.as_str());
-        let text = if include_name { format!("{name} {value}") } else { value.into() };
+        let value = match &date {
+            Some(date) if date.source != item.note.id => format!("({})", date.value),
+            Some(date) => date.value.clone(),
+            None => "—".to_owned(),
+        };
+        let text = if include_name { format!("{name} {value}") } else { value.clone() };
         let label = gtk::Label::builder()
             .label(text)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -118,14 +136,27 @@ impl Window {
             label.add_css_class("caption");
         }
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        if !include_name {
+            content.append(&date_icon(field == "due-on"));
+        }
         content.append(&label);
         let button = gtk::MenuButton::builder().child(&content).valign(gtk::Align::Center).build();
         if include_name {
             button.add_css_class("flat");
             button.add_css_class("zib-work-quiet");
+        } else {
+            button.add_css_class("zib-work-date");
         }
-        button.set_tooltip_text(Some(&format!("{name} date · {value}")));
-        button.update_property(&[gtk::accessible::Property::Label(&format!("{name} date"))]);
+        let source = date
+            .as_ref()
+            .filter(|d| d.source != item.note.id)
+            .and_then(|d| tree.items.get(&d.source))
+            .map(|item| format!(" · Inherited from {}", display_title(&item.title)))
+            .unwrap_or_default();
+        button.set_tooltip_text(Some(&format!("{name} date · {value}{source}")));
+        button.update_property(&[gtk::accessible::Property::Label(&format!(
+            "{name} date · {value}{source}"
+        ))]);
         let picker = date_picker(item, tree, field);
         let w = self.clone();
         button.set_create_popup_func(move |button| {
@@ -257,6 +288,7 @@ impl Window {
             let title = display_title(&tree.items[&parent].title);
             let label = gtk::Label::builder()
                 .label(title)
+                .max_width_chars(18)
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .xalign(0.0)
                 .build();
@@ -268,13 +300,7 @@ impl Window {
                 .tooltip_text(format!("Open parent · {title}"))
                 .build();
             let w = self.clone();
-            button.connect_clicked(move |_| {
-                if occurrence {
-                    w.open_note_direct(space, parent);
-                } else {
-                    w.open_note(space, parent);
-                }
-            });
+            button.connect_clicked(move |_| w.open_note_direct(space, parent));
             button
         } else {
             gtk::Button::builder().label("No parent").sensitive(false).build()
@@ -560,6 +586,40 @@ impl Window {
     }
 }
 
+fn date_icon(due: bool) -> gtk::DrawingArea {
+    let icon = gtk::DrawingArea::builder().content_width(16).content_height(16).build();
+    icon.set_draw_func(move |icon, cx, width, height| {
+        let ink = icon.color();
+        cx.translate(f64::from(width - 16) / 2.0, f64::from(height - 16) / 2.0);
+        cx.set_source_rgba(
+            f64::from(ink.red()),
+            f64::from(ink.green()),
+            f64::from(ink.blue()),
+            f64::from(ink.alpha()),
+        );
+        cx.set_line_width(1.4);
+        cx.set_line_cap(gtk::cairo::LineCap::Round);
+        cx.set_line_join(gtk::cairo::LineJoin::Round);
+        if due {
+            cx.move_to(3.5, 14.0);
+            cx.line_to(3.5, 3.0);
+            cx.curve_to(7.0, 0.0, 9.0, 6.0, 13.0, 3.0);
+            cx.line_to(13.0, 9.5);
+            cx.curve_to(9.0, 12.5, 7.0, 6.5, 3.5, 9.5);
+        } else {
+            cx.rectangle(2.0, 3.5, 12.0, 10.5);
+            for x in [5.0, 11.0] {
+                cx.move_to(x, 2.0);
+                cx.line_to(x, 5.0);
+            }
+            cx.move_to(2.0, 7.0);
+            cx.line_to(14.0, 7.0);
+        }
+        let _ = cx.stroke();
+    });
+    icon
+}
+
 pub(super) fn focus_picker(page: &gtk::Box) {
     let Some(input) = page.first_child().and_then(|content| content.first_child()) else { return };
     let input = input.downgrade();
@@ -649,9 +709,6 @@ list.zib-work-picker-list > row {
 }
 .zib-work-emphasis.zib-work-overdue .zib-work-title-text,
 .zib-work-emphasis.zib-work-warning .zib-work-title-text {
-    font-weight: bold;
-}
-.zib-work-fields .zib-work-field-name {
     font-weight: bold;
 }
 button.zib-work-field-control,

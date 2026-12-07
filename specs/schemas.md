@@ -134,4 +134,9 @@ in the space document specification, rather than from a same-named entry in `fie
 behavior follows the timestamp comparison and range rules in the [search ranges][ranges]
 specification, including partial calendar values, explicit offsets, and exact milliseconds.
 
+## Note properties dialog
+
+The desktop **Note properties** action opens a dialog from the note menu. The dialog lists the same
+selectable field values and identifier. Writing notes leave the breadcrumb area empty.
+
 [ranges]: search-ranges.md

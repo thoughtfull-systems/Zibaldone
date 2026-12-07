@@ -13,16 +13,18 @@ use zib_core::work::{Item, Tree};
 
 use crate::app::core;
 
-use super::Window;
+use super::{Window, ask};
 
 mod controls;
 mod drag;
+mod drawer;
 mod flow;
 mod quick_add;
 mod recurrence;
 mod status;
 mod titles;
 
+pub(super) use drawer::DrawerOrigin;
 use quick_add::Section;
 
 type AdditionKey = (Id, Id, &'static str);
@@ -31,7 +33,9 @@ pub(super) struct WorkPanel {
     additions: RefCell<HashMap<AdditionKey, Rc<quick_add::AddRow>>>,
     completed: Cell<bool>,
     dragging: Cell<bool>,
+    pub drawer: drawer::TaskDrawer,
     expanded: RefCell<HashSet<Id>>,
+    pub filters: gtk::Box,
     generation: Cell<u64>,
     pub header: gtk::Box,
     pub(super) popovers: Cell<usize>,
@@ -42,6 +46,7 @@ pub(super) struct WorkPanel {
     row_expanders: gtk::SizeGroup,
     row_indicators: gtk::SizeGroup,
     pub selected: Cell<Option<Id>>,
+    pub start_body: gtk::Button,
     title_open: RefCell<Option<glib::SourceId>>,
     titles: RefCell<HashMap<(Id, Id), Rc<titles::TitleEdit>>>,
     pub tree: RefCell<Tree>,
@@ -50,15 +55,25 @@ pub(super) struct WorkPanel {
 
 impl WorkPanel {
     pub fn new() -> Self {
-        let header = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let widget = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let filters = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        filters.add_css_class("zib-work-filters");
+        filters.set_halign(gtk::Align::End);
+        filters.set_visible(false);
+        let start_body = notes_button("");
+        start_body.set_visible(false);
+        let header = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        header.add_css_class("zib-work-header");
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        widget.add_css_class("zib-work-sections");
         header.set_visible(false);
         widget.set_visible(false);
         Self {
             additions: RefCell::default(),
             completed: Cell::new(false),
             dragging: Cell::new(false),
+            drawer: drawer::TaskDrawer::new(),
             expanded: RefCell::default(),
+            filters,
             generation: Cell::new(0),
             header,
             popovers: Cell::new(0),
@@ -69,6 +84,7 @@ impl WorkPanel {
             row_expanders: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
             row_indicators: gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal),
             selected: Cell::new(None),
+            start_body,
             title_open: RefCell::default(),
             titles: RefCell::default(),
             tree: RefCell::default(),
@@ -135,8 +151,30 @@ fn clear(panel: &gtk::Box) {
     }
 }
 
+fn notes_button(label: &str) -> gtk::Button {
+    let button =
+        gtk::Button::builder().label(label).css_classes(["flat", "zib-work-start-body"]).build();
+    if let Some(text) = button.child().and_downcast::<gtk::Label>() {
+        text.set_xalign(0.0);
+    }
+    button
+}
+
+fn work_body(kind: &str, title: &str) -> String {
+    let mut body = if kind == schema::PROJECT { "# ".to_owned() } else { String::new() };
+    for character in title.trim().chars() {
+        if character.is_ascii_punctuation() {
+            body.push('\\');
+        }
+        body.push(character);
+    }
+    body.push_str("\n\n");
+    body
+}
+
 impl Window {
     pub(super) fn connect_work(&self) {
+        self.connect_task_drawer();
         let weak = std::rc::Rc::downgrade(&self.0);
         let mut date = zib_core::work::today();
         // Queries using today and urgency labels must refresh even when no note changes.
@@ -192,12 +230,12 @@ impl Window {
                     w.inner().work.selected.set(None);
                 }
             }
-            let already_open = w
-                .inner()
-                .editor
-                .borrow()
-                .as_ref()
-                .is_some_and(|e| e.space == space && e.note == context);
+            let already_open = !w.inner().workspace.showing_tasks.get()
+                && w.inner()
+                    .editor
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|e| e.space == space && e.note == context);
             if already_open {
                 if context == note
                     && let Some(highlight) = highlight
@@ -272,35 +310,51 @@ impl Window {
             .or_else(|| self.focused_work_addition())
             .or_else(|| self.focused_project_waiting());
         clear(&work.header);
+        clear(&work.filters);
+        work.filters.set_visible(false);
+        self.detach_task_drawer(DrawerOrigin::Hierarchy);
         clear(&work.widget);
         let tree = work.tree.borrow();
         let Some(item) = tree.items.get(&note) else {
             work.header.set_visible(false);
             work.widget.set_visible(false);
+            self.finish_task_drawer_layout(DrawerOrigin::Hierarchy);
             return;
         };
+        let series = tree.series.contains(&note);
         work.header.set_visible(true);
         work.widget.set_visible(true);
         let (projects, tasks): (Vec<_>, Vec<_>) = tree
             .children(note)
             .into_iter()
             .partition(|id| tree.items[id].note.type_name == schema::PROJECT);
-        work.header.append(&self.work_controls(space, item, &tree));
+        self.update_work_breadcrumb(space, item, &tree);
+        let project = item.note.type_name == schema::PROJECT;
+        let completion =
+            (!series && !item.note.is_task_occurrence()).then(|| self.completion(space, item));
+        work.header.append(&self.work_controls(space, item, &tree, None, completion.as_ref()));
+        work.start_body.set_label(if project {
+            "Add project notes…"
+        } else {
+            "Add task notes…"
+        });
+        work.header.append(&work.start_body);
+        self.update_work_body_action();
         if !projects.is_empty() || !tasks.is_empty() {
             let completed = self.show_completed_checkbox(space, note);
-            completed.set_halign(gtk::Align::End);
-            work.header.append(&completed);
+            work.filters.append(&completed);
+            work.filters.set_visible(true);
         }
-        let project = item.note.type_name == schema::PROJECT;
         if project {
             self.draw_work_section(space, note, Section::Subprojects, projects, &tree);
         }
-        if tree.series.contains(&note) {
+        if series {
             self.draw_occurrence_history(space, note, &tree);
         }
         let section = if project { Section::Tasks } else { Section::Subtasks };
         self.draw_work_section(space, note, section, tasks, &tree);
         drop(tree);
+        self.finish_task_drawer_layout(DrawerOrigin::Hierarchy);
         if let Some(entry) = focused.filter(|entry| {
             entry.is_ancestor(&work.widget)
                 || (entry.get_visible() && entry.is_ancestor(&work.header))
@@ -313,6 +367,12 @@ impl Window {
         if work.reveal.replace(false) {
             self.reveal_task_title();
         }
+    }
+
+    pub(super) fn update_work_body_action(&self) {
+        let inner = self.inner();
+        let show = inner.work.header.get_visible() && inner.widget.offers_work_body();
+        inner.work.start_body.set_visible(show);
     }
 
     fn draw_work_section(
@@ -354,12 +414,14 @@ impl Window {
     fn draw_work_list(&self, space: Id, section: Section, items: Vec<Id>, tree: &Tree) {
         let work = &self.inner().work;
         let heading = gtk::Label::builder().label(section.title()).xalign(0.0).build();
+        heading.add_css_class("zib-work-section-title");
         heading.add_css_class("heading");
         work.widget.append(&heading);
         let show_completed = work.completed.get();
         let selected = work.selected.get();
         let visible = |id: &Id| {
             show_completed
+                || self.task_drawer_matches(DrawerOrigin::Hierarchy, space, *id)
                 || selected == Some(*id)
                 || !tree.items[id].completed()
                 || tree.unfinished_below(*id)
@@ -411,7 +473,9 @@ impl Window {
             self.completion(space, item).upcast()
         };
         let row = self.work_row(space, item, depth, tree, &toggle, &indicator);
-        self.inner().work.widget.append(&row);
+        let list = &self.inner().work.widget;
+        list.append(&row);
+        self.attach_task_drawer(DrawerOrigin::Hierarchy, list, space, item, tree);
     }
 
     fn work_row(
@@ -480,7 +544,29 @@ impl Window {
         check
     }
 
+    pub(in crate::window) fn overview_completion(
+        &self,
+        space: Id,
+        item: &Item,
+        tree: &Tree,
+    ) -> Option<gtk::Widget> {
+        let id = item.note.id;
+        if !zib_core::work::is_task(&item.note.type_name) {
+            None
+        } else if let Some(occurrence) = tree.occurrences.get(&id) {
+            Some(self.occurrence_completion(space, item, occurrence).upcast())
+        } else if tree.series.contains(&id) {
+            Some(recurrence_indicator().upcast())
+        } else {
+            Some(self.completion(space, item).upcast())
+        }
+    }
+
     pub(super) fn forget_deleted_notes(&self, space: Id, deleted: &[Id]) {
+        let last = &self.inner().workspace.last_note;
+        if last.get().is_some_and(|(home, note)| home == space && deleted.contains(&note)) {
+            last.set(None);
+        }
         for id in deleted {
             self.discard_task_title(space, *id);
             self.inner().work.expanded.borrow_mut().remove(id);
@@ -494,7 +580,10 @@ impl Window {
             self.inner().work.selected.set(None);
         }
         for history in [&self.inner().back, &self.inner().forward] {
-            history.borrow_mut().retain(|(s, id)| *s != space || !deleted.contains(id));
+            history.borrow_mut().retain(|entry| match entry {
+                super::Location::Note(s, id) => *s != space || !deleted.contains(id),
+                _ => true,
+            });
         }
         self.update_history();
         let open = self
@@ -530,14 +619,89 @@ impl Window {
     }
 
     pub(super) fn new_work(&self, kind: &'static str) {
-        let Some(space) = self.current_space_id() else {
+        let Some(default) = self.current_space_id() else {
             self.toast("Make a space first");
             return;
         };
+        if kind == schema::PROJECT {
+            self.new_named_project(default);
+        } else {
+            self.create_work_note(default, kind, "", None);
+        }
+    }
+
+    fn new_named_project(&self, default: Id) {
+        let spaces = self.inner().spaces.borrow().clone();
+        let names: Vec<_> = spaces.iter().map(|(_, name, _)| name.as_str()).collect();
+        let space = gtk::DropDown::from_strings(&names);
+        if let Some(index) = spaces.iter().position(|(id, _, _)| *id == default) {
+            space.set_selected(u32::try_from(index).unwrap_or(0));
+        }
+        space.update_property(&[gtk::accessible::Property::Label("Space")]);
+        let title =
+            gtk::Entry::builder().placeholder_text("Project name").activates_default(true).build();
+        title.update_property(&[gtk::accessible::Property::Label("Project name")]);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        content.append(&title);
+        content.append(&gtk::Label::builder().label("Space").xalign(0.0).build());
+        content.append(&space);
+        let dialog = adw::AlertDialog::new(Some("New project"), None);
+        dialog.add_responses(&[("cancel", "Cancel"), ("create", "Create project")]);
+        dialog.set_default_response(Some("create"));
+        dialog.set_response_appearance("create", adw::ResponseAppearance::Suggested);
+        dialog.set_response_enabled("create", false);
+        dialog.set_extra_child(Some(&content));
+        title.connect_map(|entry| {
+            let weak = entry.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(entry) = weak.upgrade() {
+                    entry.grab_focus();
+                }
+            });
+        });
+        title.connect_changed(glib::clone!(
+            #[weak]
+            dialog,
+            move |title| dialog.set_response_enabled("create", !title.text().trim().is_empty())
+        ));
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            if dialog.choose_future(Some(&w.inner().window)).await == "create"
+                && let Some((space, _, _)) = spaces.get(space.selected() as usize)
+            {
+                w.create_work_note(*space, schema::PROJECT, &title.text(), None);
+            }
+        });
+    }
+
+    pub(in crate::window) fn new_child_task(&self, space: Id, parent: Id) {
+        let heading = if self
+            .inner()
+            .editor
+            .borrow()
+            .as_ref()
+            .is_some_and(|editor| editor.type_name == schema::PROJECT)
+        {
+            "Add task"
+        } else {
+            "Add subtask"
+        };
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            if let Some(title) = ask(&w.inner().window, heading, "", "Add").await
+                && !title.trim().is_empty()
+            {
+                w.create_work_note(space, schema::TASK, &title, Some(parent));
+            }
+        });
+    }
+
+    fn create_work_note(&self, space: Id, kind: &'static str, title: &str, parent: Option<Id>) {
         self.use_space(space);
+        let body = if title.is_empty() { String::new() } else { work_body(kind, title) };
         let (w, state) = (self.clone(), self.inner().state.clone());
         glib::spawn_future_local(async move {
-            match core(async move { state.create_work(space, kind, "", None).await }).await {
+            match core(async move { state.create_work(space, kind, &body, parent).await }).await {
                 Ok(note) => {
                     w.reload_notes();
                     w.reload_saved_searches();

@@ -402,17 +402,23 @@ pub enum LinkTarget {
 /// The target of the wikilink, embed, markdown link, or bare web address that byte `offset` of
 /// `body` falls in.
 pub fn link_at(body: &str, offset: usize) -> Option<LinkTarget> {
+    link_span_at(body, offset).map(|(_, target)| target)
+}
+
+/// The source range and target of the link that contains byte `offset`.
+pub fn link_span_at(body: &str, offset: usize) -> Option<(Range<usize>, LinkTarget)> {
     if let Some(link) = body::wikilinks(body).into_iter().find(|l| l.range.contains(&offset)) {
-        return Some(match link.fragment {
+        let target = match link.fragment {
             Some(fragment) => LinkTarget::NoteFragment(link.target, fragment),
             None => LinkTarget::Note(link.target),
-        });
+        };
+        return Some((link.range, target));
     }
     let link =
         Parser::new_ext(body, body::options()).into_offset_iter().find_map(|(event, range)| {
             match event {
                 Event::Start(Tag::Link { dest_url, .. }) if range.contains(&offset) => {
-                    Some(LinkTarget::Web(dest_url.into_string()))
+                    Some((range, LinkTarget::Web(dest_url.into_string())))
                 }
                 _ => None,
             }
@@ -421,7 +427,7 @@ pub fn link_at(body: &str, offset: usize) -> Option<LinkTarget> {
         bare_links(body)
             .into_iter()
             .find(|(range, _)| range.contains(&offset))
-            .map(|(_, url)| LinkTarget::Web(url))
+            .map(|(range, url)| (range, LinkTarget::Web(url)))
     })
 }
 

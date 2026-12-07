@@ -1,4 +1,4 @@
-//! A resizable search sidebar whose width and visibility belong to this machine.
+//! The resizable search results pane.
 
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
@@ -12,7 +12,7 @@ use crate::app::core;
 use super::{Window, pane_event_point};
 
 const COLLAPSE_WIDTH: i32 = 100;
-const DEFAULT_WIDTH: u32 = 320;
+const DEFAULT_WIDTH: u32 = 256;
 const SAVE_PAUSE: Duration = Duration::from_millis(500);
 
 pub(super) struct SearchPane {
@@ -33,13 +33,16 @@ pub(super) struct SearchPane {
 
 impl SearchPane {
     pub fn new(
-        sidebar: &gtk::Box,
+        results: &gtk::Box,
         content: &impl IsA<gtk::Widget>,
         toggle: &gtk::ToggleButton,
     ) -> Self {
+        let sidebar = results.clone();
+        sidebar.add_css_class("zib-search-pane");
+        sidebar.set_visible(false);
         let widget = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .start_child(sidebar)
+            .start_child(&sidebar)
             .end_child(content)
             .resize_start_child(false)
             .resize_end_child(true)
@@ -60,11 +63,11 @@ impl SearchPane {
             dragging: Cell::new(false),
             handle,
             interacted: Cell::new(false),
-            layout: Cell::new(SidebarLayout { visible: true, width: DEFAULT_WIDTH }),
+            layout: Cell::new(SidebarLayout { visible: false, width: DEFAULT_WIDTH }),
             pending_width: Cell::new(None),
             ready: Cell::new(false),
             saved: Cell::new(None),
-            sidebar: sidebar.clone(),
+            sidebar,
             timer: RefCell::default(),
             toggle: toggle.clone(),
             widget,
@@ -94,7 +97,7 @@ impl SearchPane {
                     .is_none_or(|event| event.button() == gdk::BUTTON_PRIMARY);
                 self.dragging.set(
                     primary
-                        && self.shows_sidebar()
+                        && self.sidebar.get_visible()
                         && pane_event_point(&self.widget, event).is_some_and(|point| {
                             self.handle
                                 .compute_bounds(&self.widget)
@@ -140,9 +143,10 @@ impl Window {
             if pane.changing.get() {
                 return;
             }
+            let visible = toggle.is_active();
             pane.interacted.set(true);
             let mut layout = pane.layout.get();
-            layout.visible = toggle.is_active();
+            layout.visible = visible;
             pane.layout.set(layout);
             pane.apply();
             w.save_search_pane();
@@ -150,7 +154,7 @@ impl Window {
         let w = self.clone();
         self.inner().sidebar_split.widget.connect_position_notify(move |widget| {
             let pane = &w.inner().sidebar_split;
-            if pane.changing.get() || !pane.ready.get() || !pane.shows_sidebar() {
+            if pane.changing.get() || !pane.ready.get() || !pane.sidebar.get_visible() {
                 return;
             }
             let width = widget.position();
@@ -183,7 +187,7 @@ impl Window {
             let stored = core(async move { state.search_sidebar().await }).await;
             let pane = &w.inner().sidebar_split;
             let mut layout =
-                stored.unwrap_or(SidebarLayout { visible: true, width: DEFAULT_WIDTH });
+                stored.unwrap_or(SidebarLayout { visible: false, width: DEFAULT_WIDTH });
             if layout.width <= u32::try_from(COLLAPSE_WIDTH).unwrap()
                 || layout.width > i32::MAX.cast_unsigned()
             {

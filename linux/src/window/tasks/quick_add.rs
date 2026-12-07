@@ -10,7 +10,7 @@ use zib_core::schema;
 
 use crate::app::core;
 
-use super::{Window, work_expander};
+use super::{Window, work_body, work_expander};
 
 #[derive(Clone, Copy)]
 pub(super) enum Section {
@@ -128,14 +128,7 @@ impl Window {
         add.busy.set(true);
         add.entry.grab_focus_without_selecting();
         // The title input is plain text, so markdown punctuation must remain literal.
-        let mut body = String::from("# ");
-        for character in submitted.trim().chars() {
-            if character.is_ascii_punctuation() {
-                body.push('\\');
-            }
-            body.push(character);
-        }
-        body.push_str("\n\n");
+        let body = work_body(kind, &submitted);
         let (w, state) = (self.clone(), self.inner().state.clone());
         glib::spawn_future_local(async move {
             let result =

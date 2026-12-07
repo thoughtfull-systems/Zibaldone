@@ -140,7 +140,6 @@ impl Window {
             button.set_popover(Some(&popup));
         });
         let control = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        control.set_hexpand(true);
         if let Some(parent) = edit.entry.parent().and_downcast::<gtk::Box>() {
             parent.remove(&edit.entry);
         }
@@ -209,7 +208,7 @@ impl Window {
             return;
         }
         let w = self.clone();
-        // A sidebar refresh can move the entry and restore its focus in the same turn.
+        // A work editor refresh can move the entry and restore its focus in the same turn.
         glib::idle_add_local_once(move || {
             // Let a click on the dropdown finish before saving a reason it might clear.
             if edit.button().is_some_and(|button| {

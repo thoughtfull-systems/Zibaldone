@@ -123,6 +123,37 @@ and use the same priority. The desktop dims and italicizes archived note titles 
 quick open, and the link picker. The editor offers an Archive action for active notes and a Restore
 action for archived notes.
 
+## Search in the workspace
+
+The desktop Search button opens the query editor. The Saved searches button lists existing
+definitions. Selecting one runs its query and shows its results beside the editor. The results
+sidebar can reopen the definition editor. Opening a result preserves the query and result list.
+
+The results sidebar starts closed on a machine with no saved layout. The agent and search results
+take turns occupying a sidebar. Existing sidebar widths and visibility preferences still apply.
+
+## Shared left sidebar
+
+On the desktop, search results and the agent occupy the same pane to the left of the editor. Both
+use the width recorded in the machine's search sidebar layout. The left-hand sidebar control opens
+search results, and Agent opens the chat in the same pane. Each pane has its own close control.
+
+The space picker defaults to All spaces. Choosing a visible space limits the task workspace and sets
+the scope of an ad hoc search. Saved searches retain their own scope.
+
+On a machine with no saved sidebar layout, the pane starts at 256 logical pixels when it opens.
+
+## Independent search results pane
+
+The Linux desktop keeps search results on the left. Opening and closing search results preserves the
+Agent pane and the center view. The search results pane retains its own width and visibility.
+
+## Deleting a saved search
+
+The search editor confirms deletion of the selected saved search. Deletion removes its entry from
+the home space's map and commits the change. If the entry changes after confirmation opens, the
+operation reports the conflict. The desktop keeps the current query as an unsaved search.
+
 [decision]: ../decisions/ZIB0022-saved-searches.md
 [document]: space-document.md
 [identifiers]: identifiers.md

@@ -59,7 +59,7 @@ impl Window {
         let Ok(writing) = inner.media_notes_write.clone().try_lock_owned() else {
             return;
         };
-        let visible = !inner.project_pane.widget.is_visible();
+        let visible = !inner.editor_scroll.is_visible();
         if visible {
             self.show_media_notes(true);
             inner.widget.grab_focus();
@@ -95,14 +95,14 @@ impl Window {
     fn remember_media_notes_width(&self) {
         let inner = self.inner();
         let width = inner.media_split.width();
-        if inner.project_pane.widget.is_visible() && width > inner.media_split.position() {
+        if inner.editor_scroll.is_visible() && width > inner.media_split.position() {
             inner.media_notes_width.set(Some(width - inner.media_split.position()));
         }
     }
 
     fn show_media_notes(&self, visible: bool) {
         let inner = self.inner();
-        inner.project_pane.widget.set_visible(visible);
+        inner.editor_scroll.set_visible(visible);
         inner.media_toggle.set_label(if visible { "Hide notes" } else { "Show notes" });
         if !visible {
             return;
@@ -112,7 +112,7 @@ impl Window {
             let Some(inner) = window.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if inner.media_source.get().is_none() || !inner.project_pane.widget.is_visible() {
+            if inner.media_source.get().is_none() || !inner.editor_scroll.is_visible() {
                 return glib::ControlFlow::Break;
             }
             let width = pane.width();
@@ -139,11 +139,6 @@ impl Window {
         inner.media_image.set_paintable(None::<&gdk::Paintable>);
         inner.media_toggle.set_visible(source.is_some());
         inner.media_pane.set_visible(source.is_some());
-        inner.open_file.set_tooltip_text(Some(if source.is_some() {
-            "Open externally"
-        } else {
-            "Open the file"
-        }));
         if let Some((source, visible)) = view {
             if previous.is_none() {
                 self.show_media_notes(visible);
@@ -156,7 +151,7 @@ impl Window {
                 Source::Pdf(source) => self.load_pdf(source),
             }
         } else {
-            inner.project_pane.widget.set_visible(true);
+            inner.editor_scroll.set_visible(true);
             self.show_mode();
         }
     }

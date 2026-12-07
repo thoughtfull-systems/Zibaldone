@@ -562,6 +562,74 @@ skip archived ancestors and continue up the hierarchy. Keep stored dates for res
 state doesn't change completion or ordinary parent links. An independently active descendant keeps
 its archive state when its parent changes.
 
+## Task workspace
+
+The desktop Tasks view offers Today, Upcoming, Anytime, and Projects. Today shows tasks with an
+effective scheduled date of today. Upcoming shows tasks scheduled after today. Anytime shows tasks
+without an effective scheduled date. These views include tasks across visible spaces and sort by due
+date. Projects lists root projects in title order and opens each project's existing hierarchy.
+
+Opening an item from Tasks brings up its note editor. The editor presents the task's completion and
+date controls before its body. Task creation from a title uses a plain first line. The editor reads
+existing task headings and plain titles alike. Subprojects and tasks keep the existing parent and
+date inheritance rules.
+
+## Inline work editor
+
+On the desktop, projects and tasks share the note editor's scroll area with their fields and
+hierarchies. The first line is the editable title. Ordinary tasks show their completion checkbox
+beside that line. Below the title, a wrapping strip contains the schedule, deadline, status, parent,
+and any other fields for the open item. The body follows the fields. The Markdown title and body
+remain one document. The breadcrumb includes the space and ancestor path.
+
+Projects expose **New subproject** in the editor and use the existing inline additions in the
+Subprojects and Tasks sections. The sections follow the project notes. Task subtasks and occurrence
+history also follow their notes. Revealing a task scrolls the shared document. The desktop retains
+the former project sidebar width in machine settings for compatibility.
+
+## Task drawers and project navigation
+
+Selecting a task in a hierarchy or task overview opens a drawer below its row. The drawer uses the
+same editor and work fields and saves edits as the owner works. It can close in place or open the
+full task note. Selecting a project opens its editor. Its breadcrumb links to the project list and
+each ancestor. The Subprojects section provides the action to add a child project.
+
+The desktop work editor uses a wider column than the task overview. The main ribbon puts the project
+completion checkbox first, then the date chips, status, and parent controls. Date chips identify the
+field with a calendar or flag icon and show the date, an unset marker, or Inherited. Tooltips
+identify the date and its source. The status and parent controls carry their own names.
+
+## Project names in task drawers
+
+On a project page, the task drawer omits the project path and the link back to the open project. The
+parent picker remains available. The full task note shows the project path and parent link.
+
+## Date labels
+
+Show direct dates as `YYYY-MM-DD`, inherited dates as `(YYYY-MM-DD)`, and a dash when the field has
+no effective date.
+
+## Drawer title row
+
+The task drawer places completion, the editable title, and the open and close actions on one row.
+Project and task buttons use a hand pointer. Editable text uses the text cursor.
+
+## Starting work notes
+
+The empty notes prompt fills the available row. Clicking it or the space beneath it puts the caret
+on the first body line. The editor uses one line break between the title and the empty body.
+
+## Task navigation
+
+Back and Forward include Today, Upcoming, Anytime, and Projects alongside notes. The task overview
+uses the same 60% window width as the note editor.
+
+## Full task notes
+
+Full task notes use the project editor's title styling and page background. An ordinary task puts
+completion first in the ribbon below the title. The hierarchy shows subtasks. The task drawer keeps
+a compact title and places completion beside it.
+
 [decision]: ../decisions/ZIB0025-projects-and-tasks.md
 [document]: space-document.md
 [saved]: saved-searches.md

@@ -12,9 +12,9 @@ use crate::app::core;
 
 use super::{Window, snippet_markup};
 
-struct ResultItem {
-    hit: Hit,
-    space: Id,
+pub(super) struct ResultItem {
+    pub hit: Hit,
+    pub space: Id,
 }
 
 impl Window {
@@ -24,6 +24,7 @@ impl Window {
             work.results_pending.set(true);
             return;
         }
+        self.refresh_task_overview();
         let generation = self.inner().generation.get() + 1;
         self.inner().generation.set(generation);
         let (w, state) = (self.clone(), self.inner().state.clone());
@@ -120,7 +121,7 @@ impl Window {
         glib::idle_add_local_once(move || adjustment.set_value(scroll));
     }
 
-    fn result_row(
+    pub(super) fn result_row(
         &self,
         item: &ResultItem,
         tree: Option<&Tree>,

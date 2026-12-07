@@ -218,6 +218,11 @@ The [document highlights specification](pdf-highlights.md#links-to-highlights) d
 `highlight-` fragment. A wikilink with this fragment still counts as a link to its source file note
 when Zib lists backlinks.
 
+## Link navigation on Linux
+
+Click a link to follow it. Ctrl+click places the caret inside the link's source for editing. Ctrl+O
+follows the link at the caret in the focused editor, or opens Quick Open elsewhere.
+
 [commonmark]: https://spec.commonmark.org/0.31.2/
 [gfm]: https://github.github.com/gfm/
 [katex]: https://katex.org/

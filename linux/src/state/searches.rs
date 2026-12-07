@@ -37,6 +37,17 @@ impl State {
         entries
     }
 
+    pub(crate) async fn delete_search(&self, space: Id, expected: SavedSearch) -> Result<()> {
+        let store = self.store.lock().await;
+        let document = self.space(space).await?;
+        let mut document = document.lock().await;
+        document.delete_saved_search(&expected)?;
+        store.save_space(&document)?;
+        self.changed_here(space);
+        self.send_ui(UiEvent::Changed(space));
+        Ok(())
+    }
+
     pub(crate) async fn save_search(
         &self,
         space: Id,

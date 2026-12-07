@@ -176,7 +176,7 @@ impl Window {
         if project {
             self.open_note(space, note);
         } else {
-            self.open_task(space, note);
+            self.toggle_task_drawer(super::DrawerOrigin::Hierarchy, space, note);
         }
     }
 
@@ -192,6 +192,9 @@ impl Window {
     }
 
     pub(super) fn edit_work_title(&self, space: Id, note: Id) {
+        if self.task_drawer_matches(super::DrawerOrigin::Hierarchy, space, note) {
+            self.close_task_drawer();
+        }
         let edit = self.inner().work.titles.borrow().get(&(space, note)).cloned();
         if let Some(edit) = edit.filter(|edit| edit.view.is_mapped()) {
             edit.start();
@@ -374,11 +377,13 @@ impl Window {
         let Some(edit) = work.titles.borrow().get(&key).cloned() else { return };
         let w = self.clone();
         edit.view.add_tick_callback(move |view, _| {
-            let pane = &w.inner().project_pane;
+            let scroll = &w.inner().editor_scroll;
             if w.inner().work.selected.get() == Some(key.1)
-                && let Some(bounds) = view.compute_bounds(&pane.content)
+                && let Some(content) =
+                    scroll.child().and_downcast::<gtk::Viewport>().and_then(|view| view.child())
+                && let Some(bounds) = view.compute_bounds(&content)
             {
-                let adjustment = pane.scroll.vadjustment();
+                let adjustment = scroll.vadjustment();
                 let top = (f64::from(bounds.y()) - 30.0).max(0.0);
                 if top < adjustment.value() || top > adjustment.value() + adjustment.page_size() {
                     adjustment

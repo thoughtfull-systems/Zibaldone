@@ -27,6 +27,7 @@ pub(super) struct SearchSidebar {
     pub scope: gtk::DropDown,
     pub save: gtk::Button,
     pub copy: gtk::Button,
+    pub delete: gtk::Button,
     status: gtk::Label,
     entries: RefCell<Vec<SearchEntry>>,
     selected: RefCell<Option<SearchEntry>>,
@@ -55,9 +56,13 @@ impl SearchSidebar {
         scope.update_property(&[gtk::accessible::Property::Label("Search spaces")]);
         let save = gtk::Button::with_label("Save");
         let copy = gtk::Button::with_label("Save copy…");
+        let delete = gtk::Button::with_label("Delete search…");
+        delete.add_css_class("destructive-action");
+        delete.set_visible(false);
         let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         actions.append(&save);
         actions.append(&copy);
+        actions.append(&delete);
         let status = gtk::Label::builder().xalign(0.0).wrap(true).build();
         status.add_css_class("dim-label");
         let query = gtk::ScrolledWindow::builder()
@@ -73,7 +78,6 @@ impl SearchSidebar {
         options.append(&scope);
         options.append(sort);
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        widget.append(&picker);
         widget.append(&gtk::Label::builder().label("Search definition").xalign(0.0).build());
         widget.append(&query);
         widget.append(&actions);
@@ -85,6 +89,7 @@ impl SearchSidebar {
             scope,
             save,
             copy,
+            delete,
             status,
             entries: RefCell::default(),
             selected: RefCell::default(),
@@ -122,6 +127,15 @@ impl Window {
         }
     }
 
+    pub(super) fn set_ad_hoc_scope(&self, scope: Option<Id>) {
+        let sidebar = &self.inner().search_sidebar;
+        if sidebar.key().is_none() && sidebar.scope_id() != scope {
+            let mut definition = self.search_definition();
+            definition.scope = scope;
+            self.apply_search(&definition);
+        }
+    }
+
     pub(super) fn search_spaces(&self) -> Vec<(Id, String)> {
         let scope = self.inner().search_sidebar.scope_id();
         self.inner()
@@ -145,6 +159,8 @@ impl Window {
         sidebar.save.connect_clicked(move |_| w.save_search(false));
         let w = self.clone();
         sidebar.copy.connect_clicked(move |_| w.save_search(true));
+        let w = self.clone();
+        sidebar.delete.connect_clicked(move |_| w.confirm_delete_search());
     }
 
     pub(super) fn search_edited(&self) {
@@ -176,6 +192,8 @@ impl Window {
         sidebar.save.set_css_classes(if dirty { &["suggested-action"] } else { &[] });
         sidebar.copy.set_visible(sidebar.selected.borrow().is_some());
         sidebar.copy.set_sensitive(available && !sidebar.busy.get() && sidebar.valid.get());
+        sidebar.delete.set_visible(sidebar.key().is_some());
+        sidebar.delete.set_sensitive(!sidebar.busy.get());
         sidebar.status.set_label(if sidebar.busy.get() {
             "Saving…"
         } else if sidebar.scope_id().is_some() && self.search_spaces().is_empty() {
@@ -292,8 +310,13 @@ impl Window {
                 });
             }
             let at = entries.iter().position(|e| Some((e.space, e.search.id)) == key);
-            if !dirty && let Some(at) = at {
-                *sidebar.selected.borrow_mut() = Some(entries[at].clone());
+            if let Some(at) = at {
+                if !dirty {
+                    *sidebar.selected.borrow_mut() = Some(entries[at].clone());
+                }
+            } else if key.is_some() {
+                sidebar.selected.borrow_mut().take();
+                sidebar.drafts.borrow_mut().remove(&key);
             }
             *sidebar.entries.borrow_mut() = entries;
             let labels =
@@ -312,6 +335,52 @@ impl Window {
                     .unwrap_or(definition);
                 w.apply_search(&definition);
             }
+        });
+    }
+
+    fn confirm_delete_search(&self) {
+        let sidebar = &self.inner().search_sidebar;
+        let key = sidebar.key();
+        let entry = sidebar
+            .entries
+            .borrow()
+            .iter()
+            .find(|entry| key == Some((entry.space, entry.search.id)))
+            .cloned();
+        let Some(entry) = entry else { return };
+        if sidebar.busy.get() {
+            return;
+        }
+        self.close_search_popup();
+        let name = &entry.search.name;
+        let dialog = adw::AlertDialog::new(
+            Some("Delete saved search?"),
+            Some(&format!("Remove “{name}” from Saved searches?")),
+        );
+        dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Delete")]);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+        let w = self.clone();
+        glib::spawn_future_local(async move {
+            if dialog.choose_future(Some(&w.inner().window)).await != "delete" {
+                w.open_search(false);
+                return;
+            }
+            let sidebar = &w.inner().search_sidebar;
+            if sidebar.busy.replace(true) {
+                return;
+            }
+            w.update_search_actions();
+            let state = w.inner().state.clone();
+            let result =
+                core(async move { state.delete_search(entry.space, entry.search).await }).await;
+            sidebar.busy.set(false);
+            if let Err(error) = result {
+                w.toast(&error.to_string());
+            }
+            w.reload_saved_searches();
+            w.update_search_actions();
         });
     }
 
