@@ -43,13 +43,14 @@ impl TaskView {
         }
     }
 
-    fn query(self) -> (&'static str, Sort) {
-        match self {
+    fn query(self) -> (String, Sort) {
+        let (query, sort) = match self {
             Self::Today => ("@type=task AND @scheduled-on=today", Sort::Due),
             Self::Upcoming => ("@type=task AND @scheduled-on>today", Sort::Due),
             Self::Anytime => ("@type=task AND @scheduled-on!?", Sort::Due),
             Self::Projects => ("@type=project AND @parent-id!?", Sort::Title),
-        }
+        };
+        (format!("{query} AND @archived=false AND @completed-on!? AND @skipped-on!?"), sort)
     }
 }
 
@@ -654,7 +655,7 @@ impl Window {
             let names: HashMap<_, _> = spaces.into_iter().collect();
             let ids: Vec<_> = names.keys().copied().collect();
             let result = core(async move {
-                let hits = state.search_shown(&ids, query, sort, usize::MAX)?;
+                let hits = state.search_shown(&ids, &query, sort, usize::MAX)?;
                 let mut trees = HashMap::new();
                 for space in ids {
                     trees.insert(space, state.work_tree(space).await?);
@@ -759,6 +760,50 @@ mod tests {
     use crate::test_support::{init_gtk, present, until};
     use zib_core::channel::Dirs;
     use zib_core::schema::Value;
+
+    #[test]
+    fn task_views_exclude_completed_and_archived_items() {
+        let runtime = crate::app::test_runtime();
+        let root = tempfile::tempdir().unwrap();
+        runtime.block_on(async {
+            let state = State::for_test(Dirs::under(root.path())).await.unwrap();
+            let space = state.spaces().await[0].0;
+            let today = chrono::Local::now().date_naive();
+            for (view, kind, scheduled) in [
+                (TaskView::Today, "task", Some(today)),
+                (TaskView::Upcoming, "task", Some(today + chrono::Days::new(1))),
+                (TaskView::Anytime, "task", None),
+                (TaskView::Projects, "project", None),
+            ] {
+                let active = state.create_work(space, kind, "Active", None).await.unwrap();
+                let archived = state.create_work(space, kind, "Archived", None).await.unwrap();
+                let completed = state.create_work(space, kind, "Completed", None).await.unwrap();
+                if let Some(date) = scheduled {
+                    for id in [active, archived, completed] {
+                        state
+                            .set_work_field(
+                                space,
+                                id,
+                                "scheduled-on",
+                                Some(Value::Date(date.to_string())),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                state.set_note_archived(space, archived, true).await.unwrap();
+                let completion = Value::Date(today.to_string());
+                state
+                    .set_work_field(space, completed, "completed-on", Some(completion))
+                    .await
+                    .unwrap();
+                let (query, sort) = view.query();
+                let hits = state.search_shown(&[space], &query, sort, usize::MAX).unwrap();
+                assert_eq!(hits.into_iter().map(|(_, hit)| hit.id).collect::<Vec<_>>(), [active]);
+            }
+            state.finish().await;
+        });
+    }
 
     #[test]
     fn workspace_keeps_backlinks_below_the_editor_and_opens_both_sidebars() {

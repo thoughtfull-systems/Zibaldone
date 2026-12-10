@@ -569,6 +569,9 @@ effective scheduled date of today. Upcoming shows tasks scheduled after today. A
 without an effective scheduled date. These views include tasks across visible spaces and sort by due
 date. Projects lists root projects in title order and opens each project's existing hierarchy.
 
+All four overviews exclude completed and archived items. The task overviews also exclude skipped
+occurrences.
+
 Opening an item from Tasks brings up its note editor. The editor presents the task's completion and
 date controls before its body. Task creation from a title uses a plain first line. The editor reads
 existing task headings and plain titles alike. Subprojects and tasks keep the existing parent and
